@@ -1,0 +1,45 @@
+stages:
+  - deploytest
+  - deployprod
+
+variables:
+  REGISTRY: repo.vsk.ru:5018
+  REPO_PREFIX: rtdm
+  SERVICE_NAME: dms_lpu
+  STACK_NAME: rtdm-services
+  GIT_STRATEGY: clone
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_REF_NAME == "test" && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_REF_NAME == "prod" && $CI_PIPELINE_SOURCE == "push"'
+
+deploy_test:
+  stage: deploytest
+  tags:
+    - perftest
+  before_script:
+    - echo "$SERVICE_PASS" | docker login "$REGISTRY" -u "$SERVICE_USER" --password-stdin
+  script:
+    - export DMS_IMAGE="$REGISTRY/$REPO_PREFIX/$SERVICE_NAME:$CI_COMMIT_SHORT_SHA"
+    - docker build -t "$DMS_IMAGE" .
+    - docker push "$DMS_IMAGE"
+    - docker rmi -f "$DMS_IMAGE"
+    - docker stack deploy -c docker-compose.yml "$STACK_NAME" --with-registry-auth
+  rules:
+    - if: '$CI_COMMIT_REF_NAME == "test" && $CI_PIPELINE_SOURCE == "push"'
+
+build_and_deploy_prod:
+  stage: deployprod
+  tags:
+    - perfprod
+  before_script:
+    - echo "$SERVICE_PASS" | docker login "$REGISTRY" -u "$SERVICE_USER" --password-stdin
+  script:
+    - export DMS_IMAGE="$REGISTRY/$REPO_PREFIX/$SERVICE_NAME:$CI_COMMIT_SHORT_SHA"
+    - docker build -t "$DMS_IMAGE" --progress=plain .
+    - docker push "$DMS_IMAGE"
+    - docker pull "$DMS_IMAGE"
+    - docker stack deploy -c docker-compose.yml "$STACK_NAME" --with-registry-auth
+  rules:
+    - if: '$CI_COMMIT_REF_NAME == "prod" && $CI_PIPELINE_SOURCE == "push"'

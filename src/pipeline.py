@@ -1,0 +1,370 @@
+"""Продакшен-пайплайн сверки: без Mainslab/parity.
+
+Entrypoint для UI и будущего API. Импортировать parity сюда нельзя.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import pandas as pd
+
+from src.ahunter_client import AddressNormCounters, get_address_normalizer
+from src.config_utils import load_matching_config
+from src.contract_lpu import (
+    ContractStats,
+    build_contract_index,
+    check_rows,
+    contract_column_names,
+    result_column_spec,
+)
+from src.enrich import enrich_sheet, summarize_matches
+from src.export import (
+    build_column_groups,
+    detect_filled_columns,
+    export_filled_zadanie,
+    export_result_excel,
+    export_result_workbook,
+)
+from src.lpu_cache import get_or_build_lpu_cache
+from src.match import LpuIndex, match_dataframe
+from src.parse_zadanie import ZadanieDocument, materialize_sheet
+from src.result_page import ResultSheetInput, build_result_page
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RunStats:
+    match: dict[str, int] = field(
+        default_factory=lambda: {
+            "total": 0,
+            "found": 0,
+            "partial_or_review": 0,
+            "multi": 0,
+            "not_found": 0,
+            "no_data": 0,
+        }
+    )
+    address_norm: AddressNormCounters = field(default_factory=AddressNormCounters)
+    lpu_hash: str = ""
+    lpu_cache_mode: str = "stub"
+    lpu_from_cache: bool = False
+    lpu_rows_prepared: int = 0
+    lpu_rows_raw: int = 0
+    normalization_version: str = ""
+    warnings: list[str] = field(default_factory=list)
+    sheets_matched: int = 0
+    sheets_skipped: int = 0
+    contract: ContractStats = field(default_factory=ContractStats)
+    contract_columns: list[str] = field(default_factory=list)
+
+    def metadata_rows(self) -> list[tuple[str, str]]:
+        an = self.address_norm.as_dict()
+        c = self.contract.as_dict()
+        rows = [
+            ("СПИСОК hash", self.lpu_hash[:16] + ("…" if len(self.lpu_hash) > 16 else "")),
+            ("Кэш СПИСКА", "hit" if self.lpu_from_cache else "rebuild"),
+            ("Режим нормализатора (кэш)", self.lpu_cache_mode),
+            ("Строк СПИСКА (после фильтра)", str(self.lpu_rows_prepared)),
+            ("normalization_version", self.normalization_version),
+            ("Ahunter (адресов)", str(an["ahunter"])),
+            ("Stub (адресов)", str(an["stub"])),
+            ("Stub fallback (адресов)", str(an["stub_fallback"])),
+            ("Всего адресов ТЗ", str(an["total"])),
+            ("Листов сверено", str(self.sheets_matched)),
+            ("Листов пропущено", str(self.sheets_skipped)),
+            ("Договор: источник", c["sources"] or "не найден"),
+            ("Договор: строк", str(c["rows"])),
+            ("Договор: проверено строк", str(c["checked"])),
+            ("Договор: найдено", str(c["found"])),
+            ("Договор: нет в договоре", str(c["not_found"])),
+            ("Договор: нет данных", str(c["no_data"])),
+        ]
+        return rows
+
+
+@dataclass
+class PipelineResult:
+    sheets: dict[str, pd.DataFrame]
+    sheet_payloads: dict[str, Any]
+    stats: RunStats
+    preview: pd.DataFrame | None = None
+    result_bytes: bytes | None = None
+
+
+def _sheet_has_name_address(df: pd.DataFrame, mapping: dict | None) -> bool:
+    from src.parse_zadanie import sheet_eligible_for_matching
+
+    return sheet_eligible_for_matching(df, mapping)
+
+
+def _attach_contract_columns(
+    enriched: pd.DataFrame,
+    checks: list[Any],
+    carried: list[str],
+) -> pd.DataFrame:
+    """Добавляет колонки договора: статус, найденный код/имя/адрес + данные листа."""
+    spec = result_column_spec()
+    out = enriched.copy()
+    out[spec["status"]] = [c.status for c in checks]
+    out[spec["matched_code"]] = [c.code for c in checks]
+    out[spec["matched_name"]] = [c.name for c in checks]
+    out[spec["matched_address"]] = [c.address for c in checks]
+    suffix = spec["suffix"]
+    for col in carried:
+        title = f"{col}{suffix}"
+        if title in out.columns:
+            continue
+        out[title] = [c.enrich.get(col, "") for c in checks]
+    return out
+
+
+def run_matching(
+    z_doc: ZadanieDocument,
+    lpu_df: pd.DataFrame,
+    *,
+    lpu_hash: str = "",
+    force_rebuild: bool = False,
+    overrides: dict[str, dict] | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    source_xlsx_name: str = "",
+    source_bytes: bytes | None = None,
+    contract_df: pd.DataFrame | None = None,
+    contract_hash: str = "",
+) -> PipelineResult:
+    """Сверка всех листов ТЗ со СПИСКОМ. progress_callback(done, total, sheet_name).
+
+    contract_df — строки листа(ов) «ЛПУ из договора» (второй барьер). Если не
+    передан, в результате колонка «ЛПУ в текущем договоре» = «Договор не подгружен».
+    """
+    overrides = overrides or {}
+    cfg = load_matching_config()
+    # кэши на весь прогон: имена ЛПУ повторяются между листами
+    cfg.setdefault("_brands_cache", {})
+    cfg.setdefault("_vmp_name_cache", {})
+    normalizer = get_address_normalizer()
+    if hasattr(normalizer, "is_configured"):
+        cache_mode = "ahunter" if normalizer.is_configured else "stub"  # type: ignore[attr-defined]
+    else:
+        cache_mode = "stub"
+
+    prepared, _key, from_cache = get_or_build_lpu_cache(
+        lpu_df,
+        file_hash=lpu_hash,
+        force_rebuild=force_rebuild,
+        normalizer=normalizer,
+    )
+    # индекс строится один раз на прогон, а не на каждый лист ТЗ
+    lpu_index = LpuIndex(
+        prepared,
+        min_token_len=int(cfg.get("min_token_length", 3)),
+        cfg=cfg,
+    )
+
+    contract_index = build_contract_index(
+        contract_df,
+        normalizer=normalizer,
+        file_hash=contract_hash,
+        force_rebuild=force_rebuild,
+    )
+    contract_stats = ContractStats(
+        source_found=contract_index is not None,
+        source_names=list(getattr(contract_index, "source_sheets", []) or []),
+        rows=0 if contract_index is None else len(contract_index.df),
+    )
+    contract_carry: list[str] = (
+        list(contract_index.carried) if contract_index is not None else []
+    )
+    contract_cols = contract_column_names(contract_carry)
+
+    stats = RunStats(
+        lpu_hash=lpu_hash or "",
+        lpu_cache_mode=cache_mode,
+        lpu_from_cache=from_cache,
+        lpu_rows_prepared=len(prepared),
+        lpu_rows_raw=len(lpu_df),
+        normalization_version=str(cfg.get("normalization_version") or ""),
+        contract_columns=contract_cols,
+    )
+
+    if contract_index is None:
+        msg = (
+            "Договор не подгружен: лист «ЛПУ из договора» / «ЛПУ текущий договор» "
+            "не найден ни в задании, ни в отдельном файле — второй барьер сверки "
+            "не пройден."
+        )
+        stats.warnings.append(msg)
+        logger.warning(msg)
+
+    enrich_titles, tech_titles, _ = build_column_groups()
+    result_sheets: dict[str, pd.DataFrame] = {}
+    sheet_payloads: dict[str, Any] = {}
+    page_inputs: list[ResultSheetInput] = []
+    preview_frames: list[pd.DataFrame] = []
+
+    sheet_frames: list[tuple[Any, pd.DataFrame, dict]] = []
+    for sheet in z_doc.sheets:
+        ov = overrides.get(sheet.name, {})
+        mapping = ov.get("mapping") or sheet.mapping
+        z_df = materialize_sheet(
+            sheet,
+            header_row=ov.get("header_row"),
+            mapping=mapping,
+        )
+        if not _sheet_has_name_address(z_df, mapping):
+            msg = (
+                f"Лист «{sheet.name}»: не найдены колонки названия и адреса — "
+                "сверка пропущена."
+            )
+            stats.warnings.append(msg)
+            stats.sheets_skipped += 1
+            logger.warning(msg)
+            continue
+        sheet_frames.append((sheet, z_df, mapping))
+
+    grand_total = sum(len(df) for _, df, _ in sheet_frames) or 1
+    grand_done = 0
+
+    for sheet, z_df, mapping in sheet_frames:
+        if should_stop and should_stop():
+            raise InterruptedError("Остановлено пользователем")
+
+        sheet_start = grand_done
+
+        def _cb(
+            done: int,
+            total: int,
+            _gs: int = sheet_start,
+            _name: str = sheet.name,
+        ) -> None:
+            nonlocal grand_done
+            grand_done = _gs + done
+            if progress_callback:
+                progress_callback(grand_done, grand_total, _name)
+
+        matches, sheet_addr = match_dataframe(
+            z_df,
+            prepared,
+            normalizer=normalizer,
+            progress_callback=_cb,
+            should_stop=should_stop,
+            sheet_name=sheet.name,
+            return_addr_stats=True,
+            index=lpu_index,
+        )
+        assert isinstance(sheet_addr, AddressNormCounters)
+        stats.address_norm.merge(sheet_addr)
+        grand_done = sheet_start + len(z_df)
+
+        enriched = enrich_sheet(z_df, matches)
+
+        # --- второй барьер: проверка по ЛПУ из договора ---
+        rows_payload = [
+            {
+                "code": str(m.enrich.get("code") or ""),
+                "name": str(m.matched_name or ""),
+                "address": str(m.matched_address or ""),
+                "task_name": str(z_df.iloc[i].get("_lpu_name") or ""),
+                "task_address": str(z_df.iloc[i].get("_lpu_address") or ""),
+            }
+            for i, m in enumerate(matches)
+        ]
+        checks, sheet_contract = check_rows(
+            contract_index, rows_payload, should_stop=should_stop
+        )
+        contract_stats.merge(sheet_contract)
+        enriched = _attach_contract_columns(enriched, checks, contract_carry)
+
+        result_sheets[sheet.name] = enriched
+        sheet_header_row = int(
+            overrides.get(sheet.name, {}).get("header_row", sheet.detection.header_row)
+        )
+        sheet_payloads[sheet.name] = {
+            "header_row": sheet_header_row,
+            "enriched": enriched,
+            "enrich_columns": enrich_titles,
+            "technical_columns": tech_titles,
+            "contract_columns": contract_cols,
+            "fill_columns": detect_filled_columns(enriched),
+        }
+        page_inputs.append(
+            ResultSheetInput(
+                sheet_name=sheet.name,
+                z_df=z_df,
+                matches=matches,
+                checks=checks,
+                header_row=sheet_header_row,
+                raw=sheet.raw,
+                mapping=mapping,
+            )
+        )
+        for k, v in summarize_matches(matches).items():
+            stats.match[k] = stats.match.get(k, 0) + v
+        preview_frames.append(enriched.assign(_лист=sheet.name))
+        stats.sheets_matched += 1
+
+    preview = (
+        pd.concat(preview_frames, ignore_index=True) if preview_frames else None
+    )
+
+    stats.contract = contract_stats
+    if contract_index is not None:
+        stats.warnings.append(
+            f"Проверка по договору: найдено {contract_stats.found}, "
+            f"нет в договоре {contract_stats.not_found}."
+        )
+
+    result_bytes: bytes | None = None
+    result_page = build_result_page(
+        page_inputs, contract_present=contract_index is not None
+    )
+    name_l = (source_xlsx_name or "").lower()
+    if source_bytes and name_l.endswith((".xlsx", ".xlsm")):
+        result_bytes = export_filled_zadanie(
+            source_bytes, sheet_payloads, result_page=result_page
+        )
+    elif name_l.endswith(".pdf"):
+        result_bytes = export_result_workbook(
+            result_sheets, result_page=result_page
+        )
+    elif result_sheets:
+        result_bytes = export_result_excel(result_sheets, result_page=result_page)
+
+    if result_bytes:
+        result_bytes = _append_summary_sheet(result_bytes, stats)
+
+    return PipelineResult(
+        sheets=result_sheets,
+        sheet_payloads=sheet_payloads,
+        stats=stats,
+        preview=preview,
+        result_bytes=result_bytes,
+    )
+
+
+def _append_summary_sheet(xlsx_bytes: bytes, stats: RunStats) -> bytes:
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    bio = BytesIO(xlsx_bytes)
+    try:
+        wb = load_workbook(bio)
+    except Exception:  # noqa: BLE001
+        return xlsx_bytes
+    title = "Сводка"
+    if title in wb.sheetnames:
+        wb.remove(wb[title])
+    ws = wb.create_sheet(title, 0)
+    ws.append(["Параметр", "Значение"])
+    for k, v in stats.metadata_rows():
+        ws.append([k, v])
+    for w in stats.warnings:
+        ws.append(["Предупреждение", w])
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()

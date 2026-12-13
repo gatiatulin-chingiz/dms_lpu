@@ -1,0 +1,49 @@
+version: '3.8'
+
+services:
+  dms_lpu:
+    image: ${DMS_IMAGE:-repo.vsk.ru:5018/rtdm/dms_lpu:1.0.0}
+    deploy:
+      placement:
+        constraints: [node.labels.type == service]
+      mode: replicated
+      # Streamlit держит сессию в контейнере, поэтому одна реплика.
+      replicas: 1
+      restart_policy:
+        delay: 10s
+        max_attempts: 3
+        window: 60s
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2048M
+    environment:
+      AHUNTER_URL: ${AHUNTER_URL:-}
+      AHUNTER_API_KEY: ${AHUNTER_API_KEY:-}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_stcore/health', timeout=3).read()"
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    networks:
+      - rtdm-network
+    volumes:
+      - dms_lpu_cache:/home/model_user/model/cache
+    ports:
+      - "${APP_PORT:-8501}:8080"
+    logging:
+      driver: loki
+      options:
+        loki-url: "${LOKI_URL:-http://perf-pydsp-master2.vsk.ru:3100/loki/api/v1/push}"
+
+volumes:
+  dms_lpu_cache:
+
+networks:
+  rtdm-network:
+    external: true

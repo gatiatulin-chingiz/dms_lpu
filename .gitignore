@@ -1,0 +1,16 @@
+.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+cache/
+pytest-of-grchi/
+out/
+*.log
+.streamlit/
+~$*
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
