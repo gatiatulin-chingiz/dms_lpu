@@ -12,8 +12,8 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from src.config_utils import load_matching_config
-from src.normalize import get_stop_words, split_name_and_address
+from src.config_utils import load_column_mapping, load_matching_config
+from src.normalize import get_stop_words, normalize_header_cell, split_name_and_address
 
 _SAMPLE_VALUES = 300
 _SCAN_ROWS = 3000
@@ -39,6 +39,14 @@ _ADDR_MARK_RE = re.compile(
     re.IGNORECASE,
 )
 _INDEX_RE = re.compile(r"\b\d{6}\b")
+_DETAIL_ADDR_RE = re.compile(
+    r"(?:\bул\.?\b|\bулица\b|\bпр-?кт\.?\b|\bпроспект\b|\bпер\.?\b|"
+    r"\bпереулок\b|\bш\.?\b|\bшоссе\b|\bб-?р\.?\b|\bбульвар\b|\bнаб\.?\b|"
+    r"\bнабережная\b|\bпроезд\b|\bпл\.?\b|\bплощадь\b|\bмкр\.?\b|"
+    r"\bмикрорайон\b|\bстр\.?\b|\bстроение\b|\bкорп\.?\b|\bкорпус\b|"
+    r"\bд\.?\s*\d|\bдом\b|\bкв\.?\b|\bофис\b)",
+    re.IGNORECASE,
+)
 
 # Услуги/условия обслуживания, а не название организации:
 # «Амбулаторно-поликлиническая помощь», «Франшиза 50%», «Сдача анализов»,
@@ -115,6 +123,11 @@ def _is_address_value(text: str) -> bool:
     return bool(re.search(r"\b[а-яa-z]{3,}\s+г\s*[,.]", text, re.IGNORECASE))
 
 
+def _is_detailed_address_value(text: str) -> bool:
+    """Адрес с улицей/домом/строением, а не только регион/область."""
+    return _is_address_value(text) and bool(_DETAIL_ADDR_RE.search(text or ""))
+
+
 def _is_service_value(text: str) -> bool:
     """Услуга/условие программы, а не название организации.
 
@@ -186,6 +199,7 @@ class ColumnProfile:
     name: str
     total: int
     addr_count: int = 0
+    detailed_addr_count: int = 0
     org_count: int = 0
     combo_count: int = 0
     code_count: int = 0
@@ -202,6 +216,10 @@ class ColumnProfile:
     @property
     def addr_ratio(self) -> float:
         return self.addr_count / self.total if self.total else 0.0
+
+    @property
+    def detailed_addr_ratio(self) -> float:
+        return self.detailed_addr_count / self.total if self.total else 0.0
 
     @property
     def org_ratio(self) -> float:
@@ -266,6 +284,8 @@ def _profile(df: pd.DataFrame, column: str) -> ColumnProfile:
             profile.service_count += 1
         if _is_address_value(value):
             profile.addr_count += 1
+        if _is_detailed_address_value(value):
+            profile.detailed_addr_count += 1
         if _is_combo(value):
             profile.combo_count += 1
         if _is_org_like(value):
@@ -310,6 +330,23 @@ def infer_roles(
     scores: dict[str, float] = {}
     used: set[str] = set()
 
+    anchor_cfg = load_column_mapping().get("semantic_anchors") or {}
+
+    def anchor_bonus(col: str, key: str) -> float:
+        aliases = {
+            normalize_header_cell(a)
+            for a in (anchor_cfg.get(key) or [])
+            if normalize_header_cell(a)
+        }
+        norm = normalize_header_cell(col)
+        if not aliases or not norm:
+            return 0.0
+        if norm in aliases:
+            return 2.0
+        if any(norm.startswith(a + " ") or a in norm for a in aliases):
+            return 1.0
+        return 0.0
+
     def pick(
         key: str,
         predicate,
@@ -320,6 +357,7 @@ def infer_roles(
     ) -> None:
         best_col = None
         best_score = 0.0
+        best_bonus = -1.0
         for col, prof in profiles.items():
             if col in used or prof.total < min_rows:
                 continue
@@ -328,18 +366,34 @@ def infer_roles(
             if not predicate(prof):
                 continue
             sc = score_fn(prof)
-            if sc > best_score:
-                best_col, best_score = col, sc
+            bonus = anchor_bonus(col, key)
+            if sc > best_score + 1e-9 or (
+                abs(sc - best_score) <= 1e-9 and bonus > best_bonus
+            ):
+                best_col, best_score, best_bonus = col, sc, bonus
         if best_col and best_score >= threshold:
             roles[key] = best_col
             scores[key] = min(best_score, 1.0)
             used.add(best_col)
 
-    # 1) чистый адрес
+    # 1) чистый адрес: предпочитаем колонку с улицей/домом, а не регион/область
+    def address_score(p: ColumnProfile) -> float:
+        detail = p.detailed_addr_ratio
+        diversity = min(p.distinct_ratio / 0.5, 1.0)
+        length = min(p.avg_len / 60.0, 1.0)
+        cat_penalty = 0.7 if p.is_categorical else 1.0
+        return (
+            p.addr_ratio
+            * (0.55 + 0.45 * detail)
+            * (0.65 + 0.35 * diversity)
+            * (0.75 + 0.25 * length)
+            * cat_penalty
+        )
+
     pick(
         "address",
         lambda p: p.addr_ratio >= 0.35 and p.combo_ratio < 0.5,
-        lambda p: p.addr_ratio,
+        address_score,
         threshold=0.35,
     )
 

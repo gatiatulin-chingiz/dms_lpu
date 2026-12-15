@@ -60,6 +60,43 @@ def _anchors_for_field(logical: str) -> list[str]:
     return list(_semantic_anchors().get(logical, []))
 
 
+def _alias_matches_partial(key: str, alias: str) -> bool:
+    """Частичное совпадение заголовка с якорем по границе слова.
+
+    «программа» не должна матчить комбинированную колонку
+    «программа/вид медпомощи/наименование лпу».
+    """
+    if len(key) < 4 or len(alias) < 4:
+        return False
+    if key.startswith(alias):
+        rest = key[len(alias) :]
+        return rest == "" or rest[0].isspace()
+    if alias.startswith(key):
+        rest = alias[len(key) :]
+        return rest == "" or rest[0].isspace()
+    return False
+
+
+def find_header_column_by_anchors(
+    columns: list[str], logical: str
+) -> str | None:
+    """Колонка по точному/начальному совпадению нормализованного заголовка."""
+    norm_aliases = [
+        normalize_header_cell(a) for a in _anchors_for_field(logical)
+    ]
+    norm_aliases = [a for a in norm_aliases if a]
+    for col in columns:
+        if normalize_header_cell(col) in norm_aliases:
+            return col
+    partial = [
+        col
+        for col in columns
+        if (key := normalize_header_cell(col))
+        and any(_alias_matches_partial(key, alias) for alias in norm_aliases)
+    ]
+    return partial[0] if len(partial) == 1 else None
+
+
 _CORE_FIELDS = ("name", "name_full", "name_short", "name_and_address", "address")
 
 
@@ -259,6 +296,8 @@ def map_columns_from_header(
         for key, col in roles.items():
             if key in mapping:
                 mapping[key] = col
+        if not mapping.get("variant"):
+            mapping["variant"] = find_header_column_by_anchors(usable, "variant")
         conf = (
             sum(role_scores.values()) / len(role_scores) if role_scores else 0.0
         )

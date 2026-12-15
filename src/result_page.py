@@ -3,7 +3,8 @@
 База — 28 колонок Result_Mains_Lab (так же называются и в том же порядке).
 Расширения (Вкладка, ФОЗЛ по ТЗ, Предупреждение: ФОЗЛ, Франшиза,
 Наличие ЛПУ в текущем договоре) добавляются, только если есть источник,
-и подсвечиваются отдельным цветом при экспорте.
+и подсвечиваются при экспорте: данные задания и данные договора — разными
+цветами, с легендой справа от таблицы.
 
 Строки — только ЛПУ из ТЗ (имя/адрес заполнены). Эталон Result_Mains_Lab
 не читается и не копируется: всё собирается из наших матчей и справочника.
@@ -66,13 +67,16 @@ BASE_COLUMNS = [
 ]
 
 # Расширения Mainslab, которые появляются при наличии данных.
-EXTENSION_COLUMNS = [
+TASK_EXTENSION_COLUMNS = [
     "Вкладка",
     "ФОЗЛ по ТЗ",
     "Предупреждение: ФОЗЛ",
     "Франшиза",
+]
+CONTRACT_EXTENSION_COLUMNS = [
     "Наличие ЛПУ в текущем договоре",
 ]
+EXTENSION_COLUMNS = [*TASK_EXTENSION_COLUMNS, *CONTRACT_EXTENSION_COLUMNS]
 
 _ADDRESS_MARKERS = (
     "Другой город",
@@ -110,8 +114,13 @@ def build_result_page(
     sheets: Sequence[ResultSheetInput],
     *,
     contract_present: bool = False,
+    keep_row_index: bool = False,
 ) -> pd.DataFrame:
-    """Собирает единый DataFrame страницы результата."""
+    """Собирает единый DataFrame страницы результата.
+
+    keep_row_index=True добавляет служебную «_row_index» — позицию строки
+    в исходном листе задания (для переноса колонок в лист «Задание»).
+    """
     cfg = load_matching_config()
     known = _known_vmp_codes(cfg)
     glossary = list(((cfg.get("glossary") or {}).get("vmp") or {}).keys())
@@ -151,6 +160,8 @@ def build_result_page(
         columns.append("Франшиза")
     if contract_present:
         columns.append("Наличие ЛПУ в текущем договоре")
+    if keep_row_index:
+        columns.append("_row_index")
 
     out = pd.DataFrame([r for _n, rows, _f, _z in frames for r in rows])
     out = out.reindex(columns=columns)
@@ -262,11 +273,14 @@ def _sheet_rows(
         fozl_req = _val(rec.get(fozl_col)) if fozl_col else ""
         fozl_warn = _fozl_warning(fozl_req, _val(enrich.get("fozl")))
 
-        franchise = _franchise_for_row(df, i, franchise_col, default_franchise)
+        franchise = _franchise_display(
+            _franchise_for_row(df, i, franchise_col, default_franchise)
+        )
         if franchise:
             any_franchise = True
 
         row: dict[str, Any] = {
+            "_row_index": i,
             "ID исх": _id_source_value(rec, id_col, sheet.header_row),
             "Программа": program,
             "Возраст": age_display,
@@ -537,6 +551,27 @@ def _franchise_for_row(
                 return text
         j += 1
     return default
+
+
+_FRANCHISE_NUMBER_RE = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
+
+
+def _franchise_display(value: object) -> str:
+    """Доля (0,1) → проценты (10%), уже проценты оставляет как есть."""
+    text = _val(value).strip()
+    if not text or "%" in text:
+        return text
+    match = _FRANCHISE_NUMBER_RE.search(text)
+    if match is None:
+        return text
+    try:
+        number = float(match.group(0).replace(",", "."))
+    except ValueError:
+        return text
+    if not 0 < abs(number) <= 1:
+        return f"{text}%"
+    percent = f"{round(number * 100, 4):g}"
+    return f"{text[:match.start()]}{percent}%{text[match.end():]}".strip()
 
 
 def _age_display(text: str) -> str:

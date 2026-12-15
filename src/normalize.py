@@ -86,13 +86,38 @@ def split_name_and_address(combined: str | None) -> tuple[str, str]:
     if not raw:
         return "", ""
 
+    # Многострочные ячейки: организация до первой адресной строки,
+    # адрес — эта и все последующие строки (филиалы/несколько адресов).
+    if "\n" in raw or "\r" in raw:
+        lines = [ln.strip() for ln in re.split(r"[\r\n]+", raw)]
+        nonempty = [ln for ln in lines if ln]
+        if len(nonempty) >= 2:
+            first_addr = None
+            for idx, line in enumerate(lines):
+                if not line:
+                    continue
+                candidate = line.strip(" ,;-")
+                if _looks_like_address(candidate) and not _looks_like_metro_only(
+                    candidate
+                ):
+                    first_addr = idx
+                    break
+            if first_addr is not None and first_addr > 0:
+                name_lines = [ln for ln in lines[:first_addr] if ln]
+                addr_lines = [ln for ln in lines[first_addr:] if ln]
+                if name_lines and addr_lines:
+                    return (
+                        " ".join(name_lines).strip(" ,;-"),
+                        "\n".join(addr_lines).strip(" ,;-"),
+                    )
+
     # Несколько хвостов в скобках: берём последний адресный
     # «… (филиал) (г. Москва, ул. …)» / «… (МО, Дубна г, …) (141986, …)»
     paren_parts = re.findall(r"\(([^()]{6,})\)", raw)
     if paren_parts:
         for addr in reversed(paren_parts):
             addr = addr.strip()
-            if _looks_like_address(addr):
+            if _looks_like_address(addr) and not _looks_like_metro_only(addr):
                 # имя — всё до этой скобки (с учётом возможного хвоста после)
                 idx = raw.rfind(f"({addr})")
                 if idx < 0:
@@ -177,6 +202,16 @@ def _looks_like_metro_only(text: str) -> bool:
     t = (text or "").lower().strip()
     if not t:
         return False
+    # «м. Улица 1905 года» / «м. Проспект Мира»: слово «улица» — часть
+    # названия станции, а не адрес.
+    if (
+        re.match(r"^(?:ст\.?\s*)?(?:м\.?|метро)\s+", t)
+        and "," not in t
+        and not re.search(
+            r"\bд\.?\s*\d|\bдом\b|\bстр\.?\s*\d|\bкорп\.", t
+        )
+    ):
+        return True
     if _has_street_or_house(t):
         return False
     return bool(

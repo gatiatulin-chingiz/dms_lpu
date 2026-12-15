@@ -27,11 +27,19 @@ from src.export import (
     export_filled_zadanie,
     export_result_excel,
     export_result_workbook,
+    format_worksheet,
 )
 from src.lpu_cache import get_or_build_lpu_cache
 from src.match import LpuIndex, match_dataframe
+from src.normalize import normalize_header_cell
 from src.parse_zadanie import ZadanieDocument, materialize_sheet
-from src.result_page import ResultSheetInput, build_result_page
+from src.result_page import (
+    BASE_COLUMNS,
+    CONTRACT_EXTENSION_COLUMNS,
+    TASK_EXTENSION_COLUMNS,
+    ResultSheetInput,
+    build_result_page,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +99,8 @@ class PipelineResult:
     sheets: dict[str, pd.DataFrame]
     sheet_payloads: dict[str, Any]
     stats: RunStats
-    preview: pd.DataFrame | None = None
     result_bytes: bytes | None = None
+    result_page: pd.DataFrame | None = None
 
 
 def _sheet_has_name_address(df: pd.DataFrame, mapping: dict | None) -> bool:
@@ -120,6 +128,92 @@ def _attach_contract_columns(
             continue
         out[title] = [c.enrich.get(col, "") for c in checks]
     return out
+
+
+def _append_result_columns(
+    enriched: pd.DataFrame,
+    sheet_page: pd.DataFrame | None,
+    columns: list[str],
+    sheet_name: str,
+) -> list[str]:
+    """Дописывает в лист задания колонки формы результата, которых в нём нет."""
+    existing = {normalize_header_cell(c) for c in enriched.columns}
+    added: list[str] = []
+    for title in columns:
+        if title == "_row_index":
+            continue
+        if title == "Вкладка":
+            key = normalize_header_cell("Вкладка")
+            if key not in existing:
+                enriched["Вкладка"] = sheet_name
+                existing.add(key)
+                added.append(title)
+            continue
+        key = normalize_header_cell(title)
+        if title in enriched.columns or key in existing:
+            continue
+        values: list[Any] = [""] * len(enriched)
+        if sheet_page is not None and title in sheet_page.columns:
+            for _, row in sheet_page.iterrows():
+                try:
+                    idx = int(row.get("_row_index"))
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < len(values):
+                    values[idx] = row[title]
+        enriched[title] = values
+        existing.add(key)
+        added.append(title)
+    return added
+
+
+def _split_result_columns(
+    added: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """(базовая форма, расширения задания, расширения договора)."""
+    contract = set(CONTRACT_EXTENSION_COLUMNS)
+    task_ext = set(TASK_EXTENSION_COLUMNS)
+    base = [t for t in added if t not in contract and t not in task_ext]
+    return (
+        base,
+        [t for t in added if t in task_ext],
+        [t for t in added if t in contract],
+    )
+
+
+def _forward_result_columns(
+    sheet_payloads: dict[str, Any],
+    page_inputs: list[ResultSheetInput],
+    result_page: pd.DataFrame,
+    *,
+    contract_present: bool,
+) -> None:
+    """Все колонки Result_Service_Lab должны присутствовать в листе задания."""
+    columns = [str(c) for c in result_page.columns]
+    if not columns:
+        return
+    for inp in page_inputs:
+        payload = sheet_payloads.get(inp.sheet_name)
+        if payload is None:
+            continue
+        enriched: pd.DataFrame = payload["enriched"]
+        sheet_page = build_result_page(
+            [inp],
+            contract_present=contract_present,
+            keep_row_index=True,
+        )
+        added = _append_result_columns(
+            enriched, sheet_page, columns, inp.sheet_name
+        )
+        base, task_ext, contract_ext = _split_result_columns(added)
+        payload["result_base_columns"] = base
+        payload["result_task_extension_columns"] = task_ext
+        payload["result_contract_extension_columns"] = contract_ext
+        logger.info(
+            "Лист «%s»: перенесено колонок формы результата — %s",
+            inp.sheet_name,
+            len(added),
+        )
 
 
 def run_matching(
@@ -204,7 +298,6 @@ def run_matching(
     result_sheets: dict[str, pd.DataFrame] = {}
     sheet_payloads: dict[str, Any] = {}
     page_inputs: list[ResultSheetInput] = []
-    preview_frames: list[pd.DataFrame] = []
 
     sheet_frames: list[tuple[Any, pd.DataFrame, dict]] = []
     for sheet in z_doc.sheets:
@@ -270,6 +363,7 @@ def run_matching(
                 "address": str(m.matched_address or ""),
                 "task_name": str(z_df.iloc[i].get("_lpu_name") or ""),
                 "task_address": str(z_df.iloc[i].get("_lpu_address") or ""),
+                "variant": str(z_df.iloc[i].get("_lpu_variant") or ""),
             }
             for i, m in enumerate(matches)
         ]
@@ -304,12 +398,7 @@ def run_matching(
         )
         for k, v in summarize_matches(matches).items():
             stats.match[k] = stats.match.get(k, 0) + v
-        preview_frames.append(enriched.assign(_лист=sheet.name))
         stats.sheets_matched += 1
-
-    preview = (
-        pd.concat(preview_frames, ignore_index=True) if preview_frames else None
-    )
 
     stats.contract = contract_stats
     if contract_index is not None:
@@ -321,6 +410,12 @@ def run_matching(
     result_bytes: bytes | None = None
     result_page = build_result_page(
         page_inputs, contract_present=contract_index is not None
+    )
+    _forward_result_columns(
+        sheet_payloads,
+        page_inputs,
+        result_page,
+        contract_present=contract_index is not None,
     )
     name_l = (source_xlsx_name or "").lower()
     if source_bytes and name_l.endswith((".xlsx", ".xlsm")):
@@ -341,8 +436,8 @@ def run_matching(
         sheets=result_sheets,
         sheet_payloads=sheet_payloads,
         stats=stats,
-        preview=preview,
         result_bytes=result_bytes,
+        result_page=result_page,
     )
 
 
@@ -365,6 +460,7 @@ def _append_summary_sheet(xlsx_bytes: bytes, stats: RunStats) -> bytes:
         ws.append([k, v])
     for w in stats.warnings:
         ws.append(["Предупреждение", w])
+    format_worksheet(ws)
     out = BytesIO()
     wb.save(out)
     return out.getvalue()

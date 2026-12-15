@@ -59,6 +59,11 @@ def raw_table_fingerprint(df: pd.DataFrame) -> str:
     """
     n = len(df)
     cols = [c for c in _RAW_FINGERPRINT_COLS if c in df.columns]
+    if not cols:
+        # Лист договора идёт со своими колонками (_contract_*) — без значимых
+        # колонок отпечаток схлопнулся бы в «число строк», и два разных файла
+        # одинаковой длины получили бы один кэш.
+        cols = [str(c) for c in df.columns]
     h = hashlib.sha256()
     h.update(f"rows:{n}|".encode())
     h.update(("|".join(cols) + "|").encode())

@@ -102,6 +102,8 @@ class LpuIndex:
         # код записи → адреса филиала (для эквивалентности дублей справочника)
         self.code_locations: dict[str, set[tuple[str, str, str, str]]] = defaultdict(set)
         self.family_locations: dict[str, set[tuple[str, str, str, str]]] = defaultdict(set)
+        # код → индекс записи: для поимённого вывода нескольких кодов
+        self.code_rows: dict[str, int] = {}
         # адрес (город, улица, дом) → коды на этой точке (для дублей справочника)
         self.loc_codes: dict[tuple[str, str, str], list[tuple[str, str]]] = defaultdict(list)
         self.code_names: dict[str, str] = {}
@@ -239,6 +241,7 @@ class LpuIndex:
                 self.city_index[city].add(idx)
             code_raw = (codes[idx] or "").strip()
             if code_raw and code_raw.lower() != "nan":
+                self.code_rows.setdefault(code_raw.upper().replace("–", "-"), idx)
                 fam = _code_family(code_raw, self.cfg)
                 if fam:
                     self.family_index[fam].append(idx)
@@ -1012,28 +1015,46 @@ def _code_family(code: str, cfg: dict[str, Any] | None = None) -> str:
     return c
 
 
-def _enrich_from_row(row: pd.Series, code_override: str | None = None) -> dict[str, str]:
-    list_no = str(row.get("_lpu_list_no") or "")
-    code = str(row.get("_lpu_code") or "")
+def _enrich_from_row(
+    row: pd.Series,
+    code_override: str | None = None,
+    variant_rows: list[Any] | None = None,
+) -> dict[str, str]:
+    """Данные записи справочника; при нескольких кодах — построчно по вариантам."""
+    rows = variant_rows or [row]
+    multi = len(rows) > 1
+
+    def joined(attr: str, default: str = "") -> str:
+        vals = [str(r.get(attr) or default) for r in rows]
+        return "\n".join(vals) if multi else vals[0]
+
+    list_no = joined("_lpu_list_no")
     if code_override:
         out_code = code_override
-    elif code:
-        out_code = code
     else:
-        out_code = list_no
+        codes = [
+            str(r.get("_lpu_code") or "").strip() or str(r.get("_lpu_list_no") or "")
+            for r in rows
+        ]
+        out_code = "\n".join(codes) if multi else codes[0]
+    name_full = [
+        str(r.get("_lpu_name_full") or r.get("_lpu_name") or "") for r in rows
+    ]
+    name_short = [str(r.get("_lpu_name") or "") for r in rows]
+    address = [str(r.get("_lpu_address") or "") for r in rows]
     return {
         "list_no": list_no,
         "code": out_code,
-        "rating": str(row.get("_lpu_rating") or ""),
-        "status": str(row.get("_lpu_status") or ""),
-        "go_to": str(row.get("_lpu_go_to") or ""),
-        "fozl": str(row.get("_lpu_fozl") or ""),
-        "region": str(row.get("_lpu_region") or ""),
-        "vmp": str(row.get("_lpu_vmp") or ""),
-        "age_category": str(row.get("_lpu_age") or ""),
-        "name_full": str(row.get("_lpu_name_full") or row.get("_lpu_name") or ""),
-        "name_short": str(row.get("_lpu_name") or ""),
-        "address_list": str(row.get("_lpu_address") or ""),
+        "rating": joined("_lpu_rating"),
+        "status": joined("_lpu_status"),
+        "go_to": joined("_lpu_go_to"),
+        "fozl": joined("_lpu_fozl"),
+        "region": joined("_lpu_region"),
+        "vmp": joined("_lpu_vmp"),
+        "age_category": joined("_lpu_age"),
+        "name_full": "\n".join(name_full) if multi else name_full[0],
+        "name_short": "\n".join(name_short) if multi else name_short[0],
+        "address_list": "\n".join(address) if multi else address[0],
     }
 
 
@@ -2401,6 +2422,25 @@ def match_one(
         # слабый кандидат не является ответом: не отдаём его код и название
         return MatchResult(status=status, confidence=confidence, comment=comment)
 
+    variant_rows: list[Any] | None = None
+    if code_override and "\n" in code_override:
+        best_key = best_code.upper().replace("–", "-")
+        resolved: list[Any] = []
+        for code in (c.strip() for c in code_override.splitlines()):
+            if not code:
+                continue
+            key = code.upper().replace("–", "-")
+            if key == best_key:
+                resolved.append(row)
+                continue
+            idx2 = index.code_rows.get(key)
+            if idx2 is None:
+                resolved = []
+                break
+            resolved.append(index.records[idx2])
+        if len(resolved) >= 2:
+            variant_rows = resolved
+
     return MatchResult(
         status=status,
         confidence=confidence,
@@ -2409,7 +2449,9 @@ def match_one(
         comment=comment,
         alternatives=alternatives_str,
         lpu_index=best_idx,
-        enrich=_enrich_from_row(row, code_override=code_override),
+        enrich=_enrich_from_row(
+            row, code_override=code_override, variant_rows=variant_rows
+        ),
     )
 
 

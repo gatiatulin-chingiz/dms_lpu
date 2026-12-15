@@ -19,6 +19,7 @@ from src.mainslab_firewall import (
 from src.contract_lpu import is_contract_lpu_sheet
 from src.normalize import (
     coalesce_name_address,
+    normalize_header_cell,
     split_name_and_address,
     _looks_like_address,
 )
@@ -188,6 +189,72 @@ def load_mainslab_gold_sheets(
     return ZadanieDocument(sheets=sheets, source_name=filename or str(path or ""))
 
 
+
+
+def _detect_repeated_header_blocks(
+    raw: pd.DataFrame,
+    header_row: int,
+    columns: list[str],
+) -> tuple[list[tuple[int, int, int, int, int]], set[int]]:
+    """Находит повторные шапки со сдвигом колонок и диапазоны строк под ними.
+
+    Возвращает блоки (df_start, df_end, shift_d, covered_min, covered_max):
+    в строке повторной шапки ячейка c соответствует колонке основной шапки c+d,
+    поэтому значение основной колонки j в строках блока лежит в исходной c=j-d.
+    """
+    if header_row >= len(raw) or len(raw) <= header_row + 1:
+        return [], set()
+    n_cols = min(len(columns), raw.shape[1])
+    main_norm = [
+        normalize_header_cell(v)
+        for v in raw.iloc[header_row].tolist()[:n_cols]
+    ]
+    if sum(1 for t in main_norm if t) < 3:
+        return [], set()
+
+    candidates: list[tuple[int, int, set[int]]] = []
+    for r in range(header_row + 1, len(raw)):
+        vals = raw.iloc[r].tolist()[:n_cols]
+        row_norm = [normalize_header_cell(v) for v in vals]
+        nonempty = [c for c, t in enumerate(row_norm) if t]
+        if len(nonempty) < 3:
+            continue
+        best: tuple[int, set[int]] | None = None
+        for d in range(-6, 7):
+            if d == 0:
+                continue
+            matched: set[int] = set()
+            for c in nonempty:
+                j = c + d
+                if (
+                    0 <= j < len(main_norm)
+                    and main_norm[j]
+                    and row_norm[c] == main_norm[j]
+                ):
+                    matched.add(j)
+            if len(matched) < 3:
+                continue
+            if best is None or len(matched) > len(best[1]):
+                best = (d, matched)
+        if best is None:
+            continue
+        d, matched = best
+        if len(matched) / max(len(nonempty), 1) < 0.5:
+            continue
+        candidates.append((r, d, matched))
+
+    blocks: list[tuple[int, int, int, int, int]] = []
+    skip_rows: set[int] = set()
+    for idx, (r, d, matched) in enumerate(candidates):
+        skip_rows.add(r - (header_row + 1))
+        next_r = candidates[idx + 1][0] if idx + 1 < len(candidates) else len(raw)
+        start = r + 1 - (header_row + 1)
+        end = next_r - (header_row + 1)
+        if start < end:
+            blocks.append((start, end, d, min(matched), max(matched)))
+    return blocks, skip_rows
+
+
 def materialize_sheet(
     sheet: ZadanieSheet,
     header_row: int | None = None,
@@ -212,7 +279,10 @@ def materialize_sheet(
     ogrn_col = use_map.get("ogrn")
     code_col = use_map.get("code")
     vmp_col = use_map.get("vmp")
+    variant_col = use_map.get("variant") or det.mapping.get("variant")
     # стена Mainslab: ответные колонки не кладём во входные служебные поля
+    if variant_col and is_mainslab_answer_column(variant_col):
+        variant_col = None
     if code_col and is_mainslab_answer_column(code_col):
         code_col = None
     if vmp_col and is_mainslab_answer_column(vmp_col):
@@ -225,13 +295,45 @@ def materialize_sheet(
     if combined_col and is_mainslab_answer_column(combined_col):
         combined_col = None
 
+    blocks, skip_rows = _detect_repeated_header_blocks(
+        sheet.raw, row, cols
+    )
+    col_index = {name: i for i, name in enumerate(cols)}
+
+    def src_col(row_idx: int, col: str | None) -> str | None:
+        if not col or col not in col_index:
+            return col
+        j = col_index[col]
+        for start, end, d, lo, hi in blocks:
+            if start <= row_idx < end and lo <= j <= hi:
+                shifted = j - d
+                if 0 <= shifted < len(cols):
+                    return cols[shifted]
+        return col
+
     names: list[str] = []
     addrs: list[str] = []
-    for _, r in df.iterrows():
-        name = _cell(r, name_col)
-        addr = _cell(r, addr_col)
+    cities: list[str] = []
+    inns: list[str] = []
+    ogrns: list[str] = []
+    codes: list[str] = []
+    vmps: list[str] = []
+    variants: list[str] = []
+    for idx, r in df.iterrows():
+        if idx in skip_rows:
+            names.append("")
+            addrs.append("")
+            cities.append("")
+            inns.append("")
+            ogrns.append("")
+            codes.append("")
+            vmps.append("")
+            variants.append("")
+            continue
+        name = _cell(r, src_col(idx, name_col))
+        addr = _cell(r, src_col(idx, addr_col))
         if combined_col:
-            combined = _cell(r, combined_col)
+            combined = _cell(r, src_col(idx, combined_col))
             if combined:
                 n2, a2 = split_name_and_address(combined)
                 # combined часто единственный источник (лист 2.11)
@@ -253,15 +355,22 @@ def materialize_sheet(
         name, addr = coalesce_name_address(name, addr)
         names.append(name)
         addrs.append(addr)
+        cities.append(_cell(r, src_col(idx, city_col)))
+        inns.append(_cell(r, src_col(idx, inn_col)))
+        ogrns.append(_cell(r, src_col(idx, ogrn_col)))
+        codes.append(_cell(r, src_col(idx, code_col)))
+        vmps.append(_cell(r, src_col(idx, vmp_col)))
+        variants.append(_cell(r, src_col(idx, variant_col)))
 
     df = df.copy()
     df["_lpu_name"] = names
     df["_lpu_address"] = addrs
-    df["_lpu_city"] = [_cell(r, city_col) for _, r in df.iterrows()]
-    df["_lpu_inn"] = [_cell(r, inn_col) for _, r in df.iterrows()]
-    df["_lpu_ogrn"] = [_cell(r, ogrn_col) for _, r in df.iterrows()]
-    df["_lpu_code"] = [_cell(r, code_col) for _, r in df.iterrows()]
-    df["_lpu_vmp"] = [_cell(r, vmp_col) for _, r in df.iterrows()]
+    df["_lpu_city"] = cities
+    df["_lpu_inn"] = inns
+    df["_lpu_ogrn"] = ogrns
+    df["_lpu_code"] = codes
+    df["_lpu_vmp"] = vmps
+    df["_lpu_variant"] = variants
     df["_sheet_name"] = sheet.name
 
     # убрать полностью пустые строки (все исходные колонки пустые)

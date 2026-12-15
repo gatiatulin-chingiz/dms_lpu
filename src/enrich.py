@@ -22,6 +22,13 @@ from src.normalize import normalize_header_cell
 logger = logging.getLogger(__name__)
 
 
+def _display_matched(match: MatchResult, key: str, fallback: str) -> str:
+    """Несколько кодов — все значения поля построчно, иначе обычное значение."""
+    if "\n" not in str(match.enrich.get("code") or ""):
+        return fallback
+    return str(match.enrich.get(key) or fallback)
+
+
 def enrich_sheet(
     zadanie_df: pd.DataFrame,
     matches: Iterable[MatchResult],
@@ -91,8 +98,13 @@ def enrich_sheet(
 
     out[status_title] = [m.status for m in matches_list]
     out[conf_title] = [m.confidence for m in matches_list]
-    out[name_title] = [m.matched_name for m in matches_list]
-    out[addr_title] = [m.matched_address for m in matches_list]
+    out[name_title] = [
+        _display_matched(m, "name_short", m.matched_name) for m in matches_list
+    ]
+    out[addr_title] = [
+        _display_matched(m, "address_list", m.matched_address)
+        for m in matches_list
+    ]
     out[alt_title] = [m.alternatives for m in matches_list]
     out[comment_title] = [m.comment for m in matches_list]
 
