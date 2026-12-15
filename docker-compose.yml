@@ -35,7 +35,7 @@ services:
     volumes:
       - dms_lpu_cache:/home/model_user/model/cache
     ports:
-      - "${APP_PORT:-8501}:8080"
+      - "${APP_PORT:-10658}:8080"
     logging:
       driver: loki
       options:
