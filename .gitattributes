@@ -1,3 +1,2 @@
 Dockerfile text eol=lf
 *.sh text eol=lf
-pip.conf text eol=lf

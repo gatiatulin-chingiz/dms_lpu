@@ -14,12 +14,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN useradd -m model_user
 
-# Внутренний PyPI: если в pip.conf задан index-url, он заменяет конфиг базового образа.
-COPY pip.conf /tmp/pip.conf
-RUN if grep -Eq '^[[:space:]]*index-url' /tmp/pip.conf; then \
-        cp /tmp/pip.conf /etc/pip.conf; \
-    fi \
-    && rm -f /tmp/pip.conf
+# Внутренний PyPI: по умолчанию используется конфиг базового образа.
+# Для сборки через свой Nexus/Artifactory задайте PIP_INDEX_URL и PIP_TRUSTED_HOST
+# в GitLab CI/CD Variables — пайплайн передаёт их как build-аргументы.
+ARG PIP_INDEX_URL=
+ARG PIP_TRUSTED_HOST=
+RUN if [ -n "${PIP_INDEX_URL}" ]; then \
+        printf '[global]\ntimeout = 120\nindex-url = %s\ntrusted-host = %s\n' \
+            "${PIP_INDEX_URL}" "${PIP_TRUSTED_HOST}" > /etc/pip.conf; \
+    fi
 
 COPY requirements.txt /home/model_user/model/requirements.txt
 RUN pip install --no-cache-dir --timeout=120 -r /home/model_user/model/requirements.txt
