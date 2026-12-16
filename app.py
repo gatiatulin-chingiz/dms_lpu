@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.combined import split_combined_file
+from src.config_utils import CACHE_DIR
 from src.contract_lpu import (
     ContractLpuFrame,
     combine_contract_frames,
@@ -97,12 +98,26 @@ st.markdown(
 
 UPLOAD_TYPES = ["xlsx", "xls", "csv", "pdf"]
 CONTRACT_TYPES = ["xlsx", "xls", "csv"]
+_UPLOAD_TTL_SEC = 3600
+
+
+def _scratch_dir() -> Path:
+    path = CACHE_DIR / "tmp"
+    path.mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - _UPLOAD_TTL_SEC
+    for stale in path.iterdir():
+        try:
+            if stale.is_file() and stale.stat().st_mtime < cutoff:
+                stale.unlink()
+        except OSError:
+            continue
+    return path
 
 
 def _save_upload(uploaded) -> tuple[Path, bytes]:
     data = uploaded.getvalue()
     suffix = Path(uploaded.name).suffix
-    tmp = Path(tempfile.mkstemp(suffix=suffix)[1])
+    tmp = Path(tempfile.mkstemp(prefix="upload_", suffix=suffix, dir=_scratch_dir())[1])
     tmp.write_bytes(data)
     return tmp, data
 
