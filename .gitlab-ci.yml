@@ -22,7 +22,7 @@ deploy_test:
     - echo "$SERVICE_PASS" | docker login "$REGISTRY" -u "$SERVICE_USER" --password-stdin
   script:
     - export DMS_IMAGE="$REGISTRY/$REPO_PREFIX/$SERVICE_NAME:$CI_COMMIT_SHORT_SHA"
-    - docker build --build-arg PIP_INDEX_URL="${PIP_INDEX_URL:-}" --build-arg PIP_TRUSTED_HOST="${PIP_TRUSTED_HOST:-}" -t "$DMS_IMAGE" .
+    - docker build -t "$DMS_IMAGE" .
     - docker push "$DMS_IMAGE"
     - docker rmi -f "$DMS_IMAGE"
     - docker stack deploy -c docker-compose.yml "$STACK_NAME" --with-registry-auth
@@ -37,7 +37,7 @@ build_and_deploy_prod:
     - echo "$SERVICE_PASS" | docker login "$REGISTRY" -u "$SERVICE_USER" --password-stdin
   script:
     - export DMS_IMAGE="$REGISTRY/$REPO_PREFIX/$SERVICE_NAME:$CI_COMMIT_SHORT_SHA"
-    - docker build --build-arg PIP_INDEX_URL="${PIP_INDEX_URL:-}" --build-arg PIP_TRUSTED_HOST="${PIP_TRUSTED_HOST:-}" --progress=plain -t "$DMS_IMAGE" .
+    - docker build --progress=plain -t "$DMS_IMAGE" .
     - docker push "$DMS_IMAGE"
     - docker pull "$DMS_IMAGE"
     - docker stack deploy -c docker-compose.yml "$STACK_NAME" --with-registry-auth

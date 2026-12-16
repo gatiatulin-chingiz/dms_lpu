@@ -16,18 +16,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN useradd -m model_user
 
-# Внутренний PyPI: по умолчанию используется конфиг базового образа.
-# Для сборки через свой Nexus/Artifactory задайте PIP_INDEX_URL и PIP_TRUSTED_HOST
-# в GitLab CI/CD Variables — пайплайн передаёт их как build-аргументы.
-# Без них сборка падает на pypi.org, если у раннера нет доступа в интернет.
-ARG PIP_INDEX_URL=
-ARG PIP_TRUSTED_HOST=
-RUN if [ -n "${PIP_INDEX_URL}" ]; then \
-        printf '[global]\ntimeout = 60\nretries = 1\nindex-url = %s\ntrusted-host = %s\n' \
-            "${PIP_INDEX_URL}" "${PIP_TRUSTED_HOST}" > /etc/pip.conf; \
-    else \
-        echo "WARNING: PIP_INDEX_URL пуст -> pip использует index-url базового образа"; \
-    fi
+# Внутренний PyPI: раннер perftest без доступа к pypi.org, поэтому index-url
+# берётся из pip.conf (файл обязателен для сборки, см. README).
+COPY pip.conf /etc/pip.conf
 
 COPY requirements.txt /home/model_user/model/requirements.txt
 RUN pip install --no-cache-dir --retries=1 --timeout=60 -r /home/model_user/model/requirements.txt
