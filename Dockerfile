@@ -7,6 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LC_ALL=C.UTF-8 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_RETRIES=1 \
+    PIP_DEFAULT_TIMEOUT=60 \
     STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
     STREAMLIT_SERVER_PORT=8080 \
     STREAMLIT_SERVER_HEADLESS=true \
@@ -17,15 +19,18 @@ RUN useradd -m model_user
 # Внутренний PyPI: по умолчанию используется конфиг базового образа.
 # Для сборки через свой Nexus/Artifactory задайте PIP_INDEX_URL и PIP_TRUSTED_HOST
 # в GitLab CI/CD Variables — пайплайн передаёт их как build-аргументы.
+# Без них сборка падает на pypi.org, если у раннера нет доступа в интернет.
 ARG PIP_INDEX_URL=
 ARG PIP_TRUSTED_HOST=
 RUN if [ -n "${PIP_INDEX_URL}" ]; then \
-        printf '[global]\ntimeout = 120\nindex-url = %s\ntrusted-host = %s\n' \
+        printf '[global]\ntimeout = 60\nretries = 1\nindex-url = %s\ntrusted-host = %s\n' \
             "${PIP_INDEX_URL}" "${PIP_TRUSTED_HOST}" > /etc/pip.conf; \
+    else \
+        echo "WARNING: PIP_INDEX_URL пуст -> pip использует index-url базового образа"; \
     fi
 
 COPY requirements.txt /home/model_user/model/requirements.txt
-RUN pip install --no-cache-dir --timeout=120 -r /home/model_user/model/requirements.txt
+RUN pip install --no-cache-dir --retries=1 --timeout=60 -r /home/model_user/model/requirements.txt
 
 ENV TZ=Europe/Moscow
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
