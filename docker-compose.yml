@@ -20,6 +20,9 @@ services:
     environment:
       AHUNTER_URL: ${AHUNTER_URL:-}
       AHUNTER_API_KEY: ${AHUNTER_API_KEY:-}
+      # Пусто — путь из config/sources.yaml (cache/reference/lpu_list.xls, volume
+      # dms_lpu_cache). Заполняется, если справочник лежит в другом месте.
+      LPU_DEFAULT_PATH: ${LPU_DEFAULT_PATH:-}
     healthcheck:
       test:
         - CMD

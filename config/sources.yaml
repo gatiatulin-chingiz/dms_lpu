@@ -2,6 +2,15 @@
 
 default: file
 
+# Порядок на сервисе: файл, загруженный в UI → лист-справочник внутри задания →
+# база данных → серверный файл. Ниже — последний барьер: справочник, однажды
+# положенный на диск, чтобы не загружать его в UI при каждой сверке.
+# LPU_DEFAULT_PATH перекрывает path; в контейнере путь берётся из volume
+# dms_lpu_cache, смонтированного в /home/model_user/model/cache (см. README).
+server_file:
+  enabled: true
+  path: cache/reference/lpu_list.xls
+
 database:
   enabled: false
   # Заглушка: реальный коннект не реализован

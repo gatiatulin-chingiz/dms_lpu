@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import streamlit as st
 
@@ -22,10 +23,11 @@ from src.contract_lpu import (
     is_contract_lpu_sheet,
     materialize_contract_sheet,
 )
-from src.db_source import DatabaseSourceError, load_lpu_from_database
+from src.db_source import DatabaseSourceError
 from src.file_reader import FileReadError, read_tables
 from src.header_detect import detect_header_and_map
 from src.lpu_cache import file_content_hash
+from src.lpu_source import load_db_or_server
 from src.mainslab_firewall import is_mainslab_result_sheet, is_service_result_sheet
 from src.parse_lpu_list import load_lpu_list, materialize_lpu_list
 from src.parse_zadanie import load_zadanie, materialize_sheet
@@ -179,8 +181,20 @@ def _combined_file_has_lpu_list(path: Path, filename: str) -> bool:
     return False
 
 
-def _read_sources(zadanie_file, lpu_file):
-    """Возвращает (z_doc, lpu_df, lpu_hash, z_bytes, source_xlsx_name)."""
+class _Sources(NamedTuple):
+    """Итог чтения входа: задание + справочник ЛПУ с подписью его источника."""
+
+    z_doc: Any
+    lpu_df: Any
+    lpu_hash: str
+    lpu_label: str
+    lpu_note: str | None
+    z_bytes: bytes
+    source_xlsx_name: str
+
+
+def _read_sources(zadanie_file, lpu_file) -> _Sources:
+    """Порядок справочника: файл из UI → лист в задании → БД → файл на сервере."""
     z_path, z_bytes = _save_upload(zadanie_file)
     source_xlsx_name = zadanie_file.name
 
@@ -194,7 +208,15 @@ def _read_sources(zadanie_file, lpu_file):
             raise FileReadError(
                 "Справочник ЛПУ пуст: не найдено строк с названием или кодом ЛПУ."
             )
-        return z_doc, lpu_df, l_hash, z_bytes, source_xlsx_name
+        return _Sources(
+            z_doc,
+            lpu_df,
+            l_hash,
+            f"Загруженный файл «{lpu_file.name}»",
+            None,
+            z_bytes,
+            source_xlsx_name,
+        )
 
     if _combined_file_has_lpu_list(z_path, zadanie_file.name):
         z_doc, l_doc = split_combined_file(
@@ -205,19 +227,27 @@ def _read_sources(zadanie_file, lpu_file):
             raise FileReadError(
                 "В файле найден лист справочника, но в нём нет строк с ЛПУ."
             )
-        return (
+        return _Sources(
             z_doc,
             lpu_df,
             file_content_hash(data=z_bytes),
+            f"Лист-справочник в файле «{zadanie_file.name}»",
+            None,
             z_bytes,
             source_xlsx_name,
         )
 
     z_doc = load_zadanie(path=z_path, filename=zadanie_file.name)
-    lpu_df = load_lpu_from_database()
-    if lpu_df is None or len(lpu_df) == 0:
-        raise DatabaseSourceError("В базе данных нет записей ЛПУ.")
-    return z_doc, lpu_df, "db", z_bytes, source_xlsx_name
+    ref = load_db_or_server()
+    return _Sources(
+        z_doc,
+        ref.df,
+        ref.lpu_hash,
+        ref.label,
+        ref.note,
+        z_bytes,
+        source_xlsx_name,
+    )
 
 
 def _init_state() -> None:
@@ -227,6 +257,8 @@ def _init_state() -> None:
         "addr_stats": None,
         "contract_stats": None,
         "contract_columns": None,
+        "lpu_source": None,
+        "lpu_note": None,
         "run_meta": None,
         "run_warnings": None,
     }
@@ -274,8 +306,8 @@ with col_l:
         type=UPLOAD_TYPES,
         key="lpu",
         help=(
-            "Необязательно. Если файл не выбран, система обратится к базе данных. "
-            "Файл нужен, только если справочник не хранится в базе."
+            "Необязательно. Без файла справочник берётся из базы данных, "
+            "а если база недоступна — из файла, положенного на сервер."
         ),
     )
 with col_c:
@@ -302,6 +334,8 @@ if run:
     st.session_state.addr_stats = None
     st.session_state.contract_stats = None
     st.session_state.contract_columns = None
+    st.session_state.lpu_source = None
+    st.session_state.lpu_note = None
     st.session_state.run_meta = None
     st.session_state.run_warnings = None
 
@@ -316,15 +350,13 @@ if run:
     _update(0.05, "Читаю файлы…")
 
     try:
-        z_doc, lpu_df, l_hash, z_bytes, source_xlsx_name = _read_sources(
-            zadanie_file, lpu_file
-        )
+        sources = _read_sources(zadanie_file, lpu_file)
     except DatabaseSourceError as exc:
         progress.empty()
         status.empty()
         st.error(
-            "Список ЛПУ не загружен, база данных недоступна. "
-            "Загрузите файл со справочником ЛПУ."
+            "Список ЛПУ недоступен: база данных не отвечает, справочника "
+            "на сервере нет. Загрузите файл со справочником ЛПУ."
         )
         st.caption(str(exc))
         st.stop()
@@ -340,6 +372,15 @@ if run:
         st.error(f"Не удалось прочитать входные файлы: {exc}")
         logger.exception("Ошибка чтения входных файлов")
         st.stop()
+
+    z_doc = sources.z_doc
+    lpu_df = sources.lpu_df
+    l_hash = sources.lpu_hash
+    z_bytes = sources.z_bytes
+    source_xlsx_name = sources.source_xlsx_name
+    st.session_state.lpu_source = sources.lpu_label
+    st.session_state.lpu_note = sources.lpu_note
+    st.caption(f"Справочник ЛПУ: {sources.lpu_label}.")
 
     _update(0.15, "Определяю структуру таблиц…")
 
@@ -494,6 +535,10 @@ if st.session_state.stats:
         )
 
     with st.expander("Технические детали"):
+        if st.session_state.lpu_source:
+            st.caption(f"Источник СПИСКА ЛПУ: {st.session_state.lpu_source}.")
+        if st.session_state.lpu_note:
+            st.caption(f"База данных не использована: {st.session_state.lpu_note}")
         if st.session_state.contract_stats:
             c = st.session_state.contract_stats
             if c.get("source_found"):
