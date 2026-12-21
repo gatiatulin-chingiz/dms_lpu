@@ -249,8 +249,10 @@ def _header_similarity(col: str, alias: str) -> float:
 
 def _composite_name_address(col: str) -> bool:
     has_addr = "адрес" in col or "address" in col
-    has_name = any(x in col for x in ("назван", "name", "clinic", "лпу и"))
-    if not has_name and "наименован" not in col:
+    has_name = any(
+        x in col for x in ("назван", "name", "clinic", "лпу и", "наименован")
+    )
+    if not has_name:
         # опечатки в «наименование» — только fuzzy, без литерального списка
         has_name = float(fuzz.partial_ratio(col, "наименование")) >= 80
     return has_addr and has_name
@@ -399,11 +401,14 @@ def detect_header_and_map(
         header_cells, section=section, data=data_rows
     )
 
-    needs = header_score < min_score or col_conf < 0.65
     if section == "zadanie":
-        if not mapping.get("name") and not mapping.get("name_and_address"):
-            needs = True
+        # роли определяются по значениям: если шапка найдена уверенно и
+        # название/адрес распознаны, низкое среднее из-за отсутствия
+        # второстепенных ролей (код, ВМП, город) — не повод для предупреждения
+        has_name = bool(mapping.get("name") or mapping.get("name_and_address"))
+        needs = header_score < min_score or not has_name
     else:
+        needs = header_score < min_score or col_conf < 0.65
         if not (mapping.get("name_short") or mapping.get("name_full")):
             needs = True
 
