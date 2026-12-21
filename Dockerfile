@@ -34,6 +34,7 @@ USER model_user
 COPY --chown=model_user:model_user app.py /home/model_user/model/app.py
 COPY --chown=model_user:model_user src /home/model_user/model/src
 COPY --chown=model_user:model_user config /home/model_user/model/config
+COPY --chown=model_user:model_user reference /home/model_user/model/reference
 COPY --chown=model_user:model_user make_service.sh /home/model_user/model/make_service.sh
 
 RUN chmod +x /home/model_user/model/make_service.sh
