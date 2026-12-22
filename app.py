@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -261,10 +262,39 @@ def _init_state() -> None:
         "lpu_note": None,
         "run_meta": None,
         "run_warnings": None,
+        "run_notice": None,
+        "job": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+
+def _watch_job(job: dict[str, Any]) -> None:
+    live = job["live"]
+    progress = job.pop("progress", None)
+    status = job.pop("status", None)
+    if progress is None or status is None:
+        progress = st.progress(0.0)
+        status = st.empty()
+    stop_slot = st.empty()
+    stop_clicked = stop_slot.button(
+        "Останавливаю…" if job["stopping"] else "Остановить сверку",
+        key="stop_btn",
+        disabled=bool(job["stopping"]),
+    )
+    if stop_clicked and not job["stopping"]:
+        job["stopping"] = True
+        job["stop"].set()
+        live["text"] = "Останавливаю сверку…"
+    while job["thread"].is_alive():
+        progress.progress(min(1.0, max(0.0, float(live["frac"]))))
+        status.caption(str(live["text"]))
+        time.sleep(0.25)
+    job["thread"].join()
+    stop_slot.empty()
+    progress.empty()
+    status.empty()
 
 
 def _mapping_editor(label: str, mapping: dict, options: list[str]) -> dict[str, str | None]:
@@ -325,10 +355,10 @@ st.write("")
 run = st.button(
     "Выполнить сверку",
     type="primary",
-    disabled=zadanie_file is None,
+    disabled=zadanie_file is None or st.session_state.job is not None,
 )
 
-if run:
+if run and st.session_state.job is None:
     st.session_state.result_bytes = None
     st.session_state.stats = None
     st.session_state.addr_stats = None
@@ -338,6 +368,7 @@ if run:
     st.session_state.lpu_note = None
     st.session_state.run_meta = None
     st.session_state.run_warnings = None
+    st.session_state.run_notice = None
 
     t0 = time.time()
     progress = st.progress(0.0)
@@ -456,55 +487,94 @@ if run:
 
     _update(0.3, "Сверяю ЛПУ…")
 
+    live: dict[str, Any] = {"frac": 0.3, "text": "Сверяю ЛПУ…"}
+    stop_event = threading.Event()
+
     def _cb(done: int, total: int, sheet_name: str) -> None:
-        _update(
-            0.3 + 0.6 * (done / max(total, 1)),
-            f"Сверка «{sheet_name}»: {done}/{total} строк",
+        if done >= max(total, 1):
+            live["frac"] = 0.95
+            live["text"] = "Формирую Excel…"
+        else:
+            live["frac"] = 0.3 + 0.6 * (done / max(total, 1))
+            live["text"] = f"Сверка «{sheet_name}»: {done}/{total} строк"
+
+    job: dict[str, Any] = {
+        "stop": stop_event,
+        "live": live,
+        "result": None,
+        "error": None,
+        "stopping": False,
+        "t0": t0,
+        "progress": progress,
+        "status": status,
+    }
+
+    def _worker() -> None:
+        try:
+            job["result"] = run_matching(
+                z_doc,
+                lpu_df,
+                lpu_hash=l_hash,
+                overrides=overrides,
+                progress_callback=_cb,
+                should_stop=stop_event.is_set,
+                source_xlsx_name=source_xlsx_name,
+                source_bytes=z_bytes,
+                contract_df=contract_df,
+                contract_hash=contract_hash,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            job["error"] = exc
+
+    job["thread"] = threading.Thread(target=_worker, daemon=True)
+    job["thread"].start()
+    st.session_state.job = job
+
+# --- ожидание сверки с кнопкой «Остановить» ---
+job = st.session_state.job
+if job is not None:
+    _watch_job(job)
+    st.session_state.job = None
+    err = job["error"]
+    if isinstance(err, InterruptedError):
+        st.session_state.run_notice = (
+            "warning",
+            "Сверка остановлена пользователем.",
         )
-
-    try:
-        pipe = run_matching(
-            z_doc,
-            lpu_df,
-            lpu_hash=l_hash,
-            overrides=overrides,
-            progress_callback=_cb,
-            source_xlsx_name=source_xlsx_name,
-            source_bytes=z_bytes,
-            contract_df=contract_df,
-            contract_hash=contract_hash,
+    elif err is not None:
+        if isinstance(err, FileReadError):
+            st.session_state.run_notice = ("error", str(err))
+            logger.error("Ошибка чтения", exc_info=err)
+        else:
+            st.session_state.run_notice = (
+                "error",
+                f"Не удалось выполнить сверку: {err}",
+            )
+            logger.error("Ошибка сверки", exc_info=err)
+    else:
+        pipe = job["result"]
+        st.session_state.result_bytes = pipe.result_bytes
+        st.session_state.stats = pipe.stats.match
+        st.session_state.addr_stats = pipe.stats.address_norm.as_dict()
+        st.session_state.contract_stats = pipe.stats.contract.as_dict()
+        st.session_state.contract_columns = pipe.stats.contract_columns
+        st.session_state.run_meta = pipe.stats.metadata_rows()
+        st.session_state.run_warnings = list(pipe.stats.warnings)
+        st.session_state.run_notice = (
+            "success",
+            f"Готово за {_fmt_sec(time.time() - job['t0'])}.",
         )
-    except InterruptedError as exc:
-        progress.empty()
-        status.empty()
-        st.warning(str(exc))
-        st.stop()
-    except FileReadError as exc:
-        progress.empty()
-        status.empty()
-        st.error(str(exc))
-        logger.exception("Ошибка чтения")
-        st.stop()
-    except Exception as exc:  # noqa: BLE001
-        progress.empty()
-        status.empty()
-        st.error(f"Не удалось выполнить сверку: {exc}")
-        logger.exception("Ошибка сверки")
-        st.stop()
+    st.rerun()
 
-    _update(0.95, "Формирую Excel…")
-
-    st.session_state.result_bytes = pipe.result_bytes
-    st.session_state.stats = pipe.stats.match
-    st.session_state.addr_stats = pipe.stats.address_norm.as_dict()
-    st.session_state.contract_stats = pipe.stats.contract.as_dict()
-    st.session_state.contract_columns = pipe.stats.contract_columns
-    st.session_state.run_meta = pipe.stats.metadata_rows()
-    st.session_state.run_warnings = list(pipe.stats.warnings)
-
-    progress.empty()
-    status.empty()
-    st.success(f"Готово за {_fmt_sec(time.time() - t0)}.")
+notice = st.session_state.run_notice
+if notice:
+    kind, text = notice
+    if kind == "warning":
+        st.warning(text)
+    elif kind == "error":
+        st.error(text)
+    else:
+        st.success(text)
 
 # --- результаты ---
 if st.session_state.stats:

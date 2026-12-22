@@ -252,6 +252,8 @@ def run_matching(
         force_rebuild=force_rebuild,
         normalizer=normalizer,
     )
+    if should_stop and should_stop():
+        raise InterruptedError("Остановлено пользователем")
     # индекс строится один раз на прогон, а не на каждый лист ТЗ
     lpu_index = LpuIndex(
         prepared,
@@ -265,6 +267,8 @@ def run_matching(
         file_hash=contract_hash,
         force_rebuild=force_rebuild,
     )
+    if should_stop and should_stop():
+        raise InterruptedError("Остановлено пользователем")
     contract_stats = ContractStats(
         source_found=contract_index is not None,
         source_names=list(getattr(contract_index, "source_sheets", []) or []),
@@ -350,6 +354,8 @@ def run_matching(
             index=lpu_index,
         )
         assert isinstance(sheet_addr, AddressNormCounters)
+        if should_stop and should_stop():
+            raise InterruptedError("Остановлено пользователем")
         stats.address_norm.merge(sheet_addr)
         grand_done = sheet_start + len(z_df)
 
@@ -370,6 +376,8 @@ def run_matching(
         checks, sheet_contract = check_rows(
             contract_index, rows_payload, should_stop=should_stop
         )
+        if should_stop and should_stop():
+            raise InterruptedError("Остановлено пользователем")
         contract_stats.merge(sheet_contract)
         enriched = _attach_contract_columns(enriched, checks, contract_carry)
 
