@@ -2588,6 +2588,9 @@ def match_dataframe(
     rows_payload: list[dict[str, Any]] = []
     records = zadanie_df.to_dict("records")
     for i, data in enumerate(records):
+        if bool(data.get("_merged_continuation")):
+            rows_payload.append({"i": i, "skip": True})
+            continue
         name = str(data.get("_lpu_name") or "")
         address = str(data.get("_lpu_address") or "")
         if address not in addr_cache:
@@ -2614,6 +2617,10 @@ def match_dataframe(
     workers = min(32, max(4, (os_cpu_count() or 4) * 2))
 
     def _work(payload: dict[str, Any]) -> tuple[int, MatchResult]:
+        if payload.get("skip"):
+            return payload["i"], MatchResult(
+                status=STATUS_NO_DATA, confidence=0.0, comment=""
+            )
         r = match_one(
             name=payload["name"],
             address=payload["address"],

@@ -167,6 +167,32 @@ def _append_result_columns(
     return added
 
 
+def _blank_merged_continuations(
+    enriched: pd.DataFrame,
+    z_df: pd.DataFrame,
+    flags: list[bool],
+) -> pd.DataFrame:
+    """Строки-продолжения объединённых ячеек: без маппингов, исходник на месте."""
+    idxs = [i for i, f in enumerate(flags) if f]
+    if not idxs:
+        return enriched
+    out = enriched.copy()
+    base_cols = {c for c in z_df.columns if not str(c).startswith("_")}
+    for col in out.columns:
+        vals = out[col].tolist()
+        if col in base_cols and col in z_df.columns:
+            orig = z_df[col].tolist()
+            for i in idxs:
+                if i < len(vals) and i < len(orig):
+                    vals[i] = orig[i]
+        else:
+            for i in idxs:
+                if i < len(vals):
+                    vals[i] = ""
+        out[col] = vals
+    return out
+
+
 def _split_result_columns(
     added: list[str],
 ) -> tuple[list[str], list[str], list[str]]:
@@ -358,21 +384,39 @@ def run_matching(
             raise InterruptedError("Остановлено пользователем")
         stats.address_norm.merge(sheet_addr)
         grand_done = sheet_start + len(z_df)
+        cont_flags = (
+            z_df["_merged_continuation"].fillna(False).astype(bool).tolist()
+            if "_merged_continuation" in z_df.columns
+            else [False] * len(z_df)
+        )
 
         enriched = enrich_sheet(z_df, matches)
 
         # --- второй барьер: проверка по ЛПУ из договора ---
-        rows_payload = [
-            {
-                "code": str(m.enrich.get("code") or ""),
-                "name": str(m.matched_name or ""),
-                "address": str(m.matched_address or ""),
-                "task_name": str(z_df.iloc[i].get("_lpu_name") or ""),
-                "task_address": str(z_df.iloc[i].get("_lpu_address") or ""),
-                "variant": str(z_df.iloc[i].get("_lpu_variant") or ""),
-            }
-            for i, m in enumerate(matches)
-        ]
+        rows_payload = []
+        for i, m in enumerate(matches):
+            if cont_flags[i]:
+                rows_payload.append(
+                    {
+                        "code": "",
+                        "name": "",
+                        "address": "",
+                        "task_name": "",
+                        "task_address": "",
+                        "variant": "",
+                    }
+                )
+                continue
+            rows_payload.append(
+                {
+                    "code": str(m.enrich.get("code") or ""),
+                    "name": str(m.matched_name or ""),
+                    "address": str(m.matched_address or ""),
+                    "task_name": str(z_df.iloc[i].get("_lpu_name") or ""),
+                    "task_address": str(z_df.iloc[i].get("_lpu_address") or ""),
+                    "variant": str(z_df.iloc[i].get("_lpu_variant") or ""),
+                }
+            )
         checks, sheet_contract = check_rows(
             contract_index, rows_payload, should_stop=should_stop
         )
@@ -380,6 +424,7 @@ def run_matching(
             raise InterruptedError("Остановлено пользователем")
         contract_stats.merge(sheet_contract)
         enriched = _attach_contract_columns(enriched, checks, contract_carry)
+        enriched = _blank_merged_continuations(enriched, z_df, cont_flags)
 
         result_sheets[sheet.name] = enriched
         sheet_header_row = int(
@@ -404,7 +449,8 @@ def run_matching(
                 mapping=mapping,
             )
         )
-        for k, v in summarize_matches(matches).items():
+        active_matches = [m for i, m in enumerate(matches) if not cont_flags[i]]
+        for k, v in summarize_matches(active_matches).items():
             stats.match[k] = stats.match.get(k, 0) + v
         stats.sheets_matched += 1
 

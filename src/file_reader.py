@@ -23,6 +23,10 @@ class SheetTable:
     raw: pd.DataFrame  # без header, все ячейки как есть
     source_format: str = ""
     warnings: list[str] = field(default_factory=list)
+    # 0-based (r0, r1, c0, c1) включительно из исходного xlsx/xls
+    merged_ranges: list[tuple[int, int, int, int]] = field(default_factory=list)
+    # ячейки (row, col), значение в которые перенесено из объединённой сверху
+    merged_filled: list[tuple[int, int]] = field(default_factory=list)
 
 
 def _ext(path: str | Path) -> str:
@@ -70,15 +74,26 @@ def _read_excel(
         for sheet_name in xl.sheet_names:
             df = pd.read_excel(xl, sheet_name=sheet_name, header=None, dtype=object)
             df = df.where(pd.notnull(df), None)
-            ranges = merged.get(str(sheet_name))
+            ranges = merged.get(str(sheet_name)) or []
+            filled_cells: list[tuple[int, int]] = []
             if ranges:
-                _expand_vertical_merges(df, ranges)
+                filled = _expand_vertical_merges(df, ranges)
+                filled_cells = sorted(filled)
                 logger.info(
-                    "Лист «%s»: развёрнуто %s объединённых диапазонов",
+                    "Лист «%s»: развёрнуто %s объединённых диапазонов (%s ячеек)",
                     sheet_name,
                     len(ranges),
+                    len(filled_cells),
                 )
-            sheets.append(SheetTable(name=str(sheet_name), raw=df, source_format=fmt))
+            sheets.append(
+                SheetTable(
+                    name=str(sheet_name),
+                    raw=df,
+                    source_format=fmt,
+                    merged_ranges=list(ranges),
+                    merged_filled=filled_cells,
+                )
+            )
             logger.info("Лист «%s»: %s строк, %s колонок", sheet_name, len(df), df.shape[1])
         if not sheets:
             raise FileReadError("В файле нет листов с данными.")
@@ -225,15 +240,16 @@ def _is_blank_cell(value: object) -> bool:
 def _expand_vertical_merges(
     df: pd.DataFrame,
     ranges: list[tuple[int, int, int, int]],
-) -> int:
+) -> set[tuple[int, int]]:
     """Размножает значение объединённой ячейки вниз по её диапазону.
 
     Значение хранится только в верхней левой ячейке; в таблице оно
     относится ко всем строкам объединения. Горизонтальные объединения
-    и блоки (несколько колонок) не разворачиваются.
+    и блоки (несколько колонок) не разворачиваются. Возвращает координаты
+    ячеек, в которые значение было перенесено сверху.
     """
     n_rows, n_cols = df.shape
-    filled = 0
+    filled: set[tuple[int, int]] = set()
     for r0, r1, c0, c1 in ranges:
         if r1 <= r0 or c0 != c1 or r0 >= n_rows or c0 >= n_cols:
             continue
@@ -243,7 +259,7 @@ def _expand_vertical_merges(
         for r in range(r0 + 1, min(r1, n_rows - 1) + 1):
             if _is_blank_cell(df.iat[r, c0]):
                 df.iat[r, c0] = value
-                filled += 1
+                filled.add((r, c0))
     return filled
 
 

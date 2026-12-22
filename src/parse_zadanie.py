@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
@@ -74,6 +75,8 @@ class ZadanieSheet:
     mapping: dict[str, str | None] = field(default_factory=dict)
     source_format: str = ""
     warnings: list[str] = field(default_factory=list)
+    merged_ranges: list[tuple[int, int, int, int]] = field(default_factory=list)
+    merged_filled: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -137,6 +140,8 @@ def load_zadanie(
                 mapping=dict(det.mapping),
                 source_format=table.source_format,
                 warnings=list(table.warnings or []),
+                merged_ranges=list(table.merged_ranges),
+                merged_filled=list(table.merged_filled),
             )
         )
         logger.info(
@@ -184,6 +189,8 @@ def load_mainslab_gold_sheets(
                 mapping=dict(det.mapping),
                 source_format=table.source_format,
                 warnings=list(table.warnings or []),
+                merged_ranges=list(table.merged_ranges),
+                merged_filled=list(table.merged_filled),
             )
         )
     return ZadanieDocument(sheets=sheets, source_name=filename or str(path or ""))
@@ -372,6 +379,19 @@ def materialize_sheet(
     df["_lpu_vmp"] = vmps
     df["_lpu_variant"] = variants
     df["_sheet_name"] = sheet.name
+    df["_merged_continuation"] = _merged_continuation_flags(
+        df=df,
+        header_row=row,
+        n_rows=len(df),
+        merged_ranges=sheet.merged_ranges,
+        filled_cells=set(sheet.merged_filled or []),
+        col_index=col_index,
+        name_col=name_col,
+        addr_col=addr_col,
+        combined_col=combined_col,
+        names=names,
+        addrs=addrs,
+    )
 
     # убрать полностью пустые строки (все исходные колонки пустые)
     original_cols = [c for c in df.columns if not c.startswith("_")]
@@ -389,6 +409,113 @@ def materialize_sheet(
     sheet.data = df
     logger.info("ЗАДАНИЕ «%s»: %s строк данных", sheet.name, len(df))
     return df
+
+
+def _merged_continuation_flags(
+    *,
+    df: pd.DataFrame,
+    header_row: int,
+    n_rows: int,
+    merged_ranges: list[tuple[int, int, int, int]],
+    filled_cells: set[tuple[int, int]],
+    col_index: dict[str, int],
+    name_col: str | None,
+    addr_col: str | None,
+    combined_col: str | None,
+    names: list[str],
+    addrs: list[str],
+) -> list[bool]:
+    """Строки-продолжения вертикально объединённых ячеек ЛПУ.
+
+    Если наименование (или «имя+адрес») объединено по вертикали, значение
+    разворачивается на нижние строки. Такие строки не являются отдельным
+    ЛПУ: маппинги пишутся только в первую строку блока, а в Result_Service_Lab
+    строка попадает один раз на адрес. Если у строки-продолжения есть
+    собственный адрес, отличный от адреса первой строки, — это отдельный
+    адрес того же ЛПУ, его сверяем как обычно.
+    """
+    flags = [False] * n_rows
+    if not filled_cells or not merged_ranges:
+        return flags
+    by_col: dict[int, list[tuple[int, int]]] = {}
+    for r0, r1, c0, c1 in merged_ranges:
+        if r1 > r0 and c0 == c1:
+            by_col.setdefault(c0, []).append((min(r0, r1), max(r0, r1)))
+
+    def _pos(col: str | None) -> int | None:
+        if not col:
+            return None
+        pos = col_index.get(col)
+        return pos if isinstance(pos, int) else None
+
+    def _anchor(raw_row: int, pos: int | None) -> int | None:
+        if pos is None:
+            return None
+        best: int | None = None
+        for r0, r1 in by_col.get(pos, ()):
+            if r0 < raw_row <= r1 and (best is None or r0 > best):
+                best = r0
+        return best
+
+    def _norm(v: str) -> str:
+        text = (v or "").strip().lower().replace("ё", "е")
+        return re.sub(r"[^0-9a-zа-я]+", " ", text).strip()
+
+    name_pos = _pos(name_col)
+    addr_pos = _pos(addr_col)
+    comb_pos = _pos(combined_col)
+
+    for i in range(n_rows):
+        raw_row = header_row + 1 + i
+        rec = df.iloc[i]
+        name_cell = _cell(rec, name_col)
+        addr_cell = _cell(rec, addr_col)
+        comb_cell = _cell(rec, combined_col)
+        comb_a2 = ""
+        if comb_cell:
+            _, comb_a2 = split_name_and_address(comb_cell)
+
+        name_merged = False
+        anchor_raw: int | None = None
+        if name_pos is not None and name_cell and (raw_row, name_pos) in filled_cells:
+            name_merged = True
+            anchor_raw = _anchor(raw_row, name_pos)
+        elif comb_pos is not None and comb_cell and not name_cell:
+            if (raw_row, comb_pos) in filled_cells:
+                name_merged = True
+                anchor_raw = _anchor(raw_row, comb_pos)
+
+        addr_merged = False
+        addr_own = False
+        if comb_pos is not None and comb_a2 and comb_cell:
+            if (raw_row, comb_pos) in filled_cells:
+                addr_merged = True
+            else:
+                addr_own = True
+        elif addr_pos is not None and addr_cell:
+            if (raw_row, addr_pos) in filled_cells:
+                addr_merged = True
+            else:
+                addr_own = True
+
+        if name_merged:
+            if addr_own and not addr_merged and addrs[i]:
+                anchor_idx = (
+                    anchor_raw - (header_row + 1)
+                    if anchor_raw is not None
+                    else None
+                )
+                anchor_addr = (
+                    addrs[anchor_idx]
+                    if anchor_idx is not None and 0 <= anchor_idx < n_rows
+                    else ""
+                )
+                if _norm(addrs[i]) != _norm(anchor_addr):
+                    continue
+            flags[i] = True
+        elif addr_merged and not names[i]:
+            flags[i] = True
+    return flags
 
 
 def _cell(row: pd.Series, col: str | None) -> str:

@@ -220,6 +220,8 @@ def _sheet_rows(
 
     for i in range(len(df)):
         rec = df.iloc[i]
+        if bool(rec.get("_merged_continuation")):
+            continue
         name = _val(rec.get("_lpu_name"))
         address = _val(rec.get("_lpu_address"))
         display_name = (_val(rec.get(raw_name_col)) if raw_name_col else "") or name
@@ -543,8 +545,14 @@ def _franchise_for_row(
     j = i + 1
     while j < len(df) and j <= i + 5:
         rec = df.iloc[j]
-        if _val(rec.get("_lpu_name")) or _val(rec.get("_lpu_address")):
+        if not bool(rec.get("_merged_continuation")) and (
+            _val(rec.get("_lpu_name")) or _val(rec.get("_lpu_address"))
+        ):
             break
+        if franchise_col:
+            value = _val(rec.get(franchise_col))
+            if value:
+                return value
         for col in base_cols:
             text = _val(rec.get(col))
             if text and "франшиз" in text.lower().replace("ё", "е"):
