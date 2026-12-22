@@ -174,6 +174,18 @@ _METRO_ROOM_RE = re.compile(
     r"^(?:м\.|метро\b|ст\.?\s*м\.?|оф\.|офис\b|кв\.|квартира\b|пом\.|помещ\w*\b)",
     re.IGNORECASE,
 )
+# метка станции метро в адресной строке
+_METRO_MARKER_RE = re.compile(r"(?<![а-яё])(?:м\.|метро)\s", re.IGNORECASE)
+
+
+def _metro_station_spans(cleaned: str) -> list[tuple[int, int]]:
+    """Спаны названий станций после метки метро (до следующей запятой)."""
+    spans: list[tuple[int, int]] = []
+    for m in _METRO_MARKER_RE.finditer(cleaned):
+        start = m.end()
+        comma = cleaned.find(",", start)
+        spans.append((start, comma if comma >= 0 else len(cleaned)))
+    return spans
 # латиница-гомоглифы внутри кириллического слова («комсомольский пp-т»)
 _HOMOGLYPH_MAP = str.maketrans("aceopxykmtbh", "асеорхукмтвн")
 _LATIN_RE = re.compile(r"[a-z]")
@@ -365,14 +377,23 @@ class StubAddressNormalizer:
                 street_hits.append((m.start(), g, h))
         if street_hits:
             # «Улица 1905 года м. 1905 года, Столярный переулок» — до метки метро
-            # бывает название клиники/станция, настоящая улица идёт после неё
-            metro_m = re.search(r"(?<![а-яё])(?:м\.|метро)\s", cleaned)
+            # бывает название клиники/станция, настоящая улица идёт после неё.
+            # Название станции с «уличным» словом («м. Проспект Мира») — не улица.
+            metro_spans = _metro_station_spans(cleaned)
+            if metro_spans:
+                street_hits = [
+                    h
+                    for h in street_hits
+                    if not any(s <= h[0] < e for s, e in metro_spans)
+                ]
+            metro_m = _METRO_MARKER_RE.search(cleaned)
             if metro_m:
                 after = [h for h in street_hits if h[0] > metro_m.start()]
                 if after:
                     street_hits = after
             street_hits.sort(key=lambda x: x[0])
-            _, street, postfix_house = street_hits[0]
+            if street_hits:
+                _, street, postfix_house = street_hits[0]
         if not street:
             bare = _BARE_STREET_RE.search(cleaned)
             if bare:
