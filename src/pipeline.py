@@ -478,10 +478,16 @@ def run_matching(
         )
     elif name_l.endswith(".pdf"):
         result_bytes = export_result_workbook(
-            result_sheets, result_page=result_page
+            result_sheets,
+            result_page=result_page,
+            contract_columns=contract_cols,
         )
     elif result_sheets:
-        result_bytes = export_result_excel(result_sheets, result_page=result_page)
+        result_bytes = export_result_excel(
+            result_sheets,
+            result_page=result_page,
+            contract_columns=contract_cols,
+        )
 
     if result_bytes:
         result_bytes = _append_summary_sheet(result_bytes, stats)

@@ -24,6 +24,89 @@ STATUS_REVIEW = "Низкая уверенность"
 STATUS_MULTI = "Много вариантов"
 STATUS_NO_DATA = "Нет данных в строке"
 
+_LOCATION_WORD_TOKENS = frozenset(
+    {
+        "рабочий",
+        "поселок",
+        "поселке",
+        "деревня",
+        "деревне",
+        "село",
+        "селе",
+        "станица",
+        "станице",
+        "хутор",
+        "хуторе",
+        "город",
+        "городе",
+        "городок",
+        "район",
+        "районе",
+        "микрорайон",
+        "микрорайоне",
+        "область",
+        "области",
+        "республика",
+        "республике",
+        "край",
+        "крае",
+        "улица",
+        "улице",
+        "проспект",
+        "проспекте",
+        "переулок",
+        "переулке",
+        "шоссе",
+        "бульвар",
+        "бульваре",
+        "проезд",
+        "проезде",
+        "аллея",
+        "аллее",
+        "набережная",
+        "набережной",
+        "площадь",
+        "площади",
+    }
+)
+
+_ORG_FORM_TOKENS = frozenset(
+    {
+        "ооо",
+        "ао",
+        "оао",
+        "зао",
+        "пао",
+        "ип",
+        "ано",
+        "анмо",
+        "гбу",
+        "гбуз",
+        "гауз",
+        "мбуз",
+        "гобуз",
+        "кгбу",
+        "кгауз",
+        "кгбуз",
+        "фгуп",
+        "фгбу",
+        "фгбуз",
+        "фгбоу",
+        "фгау",
+        "фбуз",
+        "гбоу",
+        "гбоуз",
+        "гку",
+        "гуп",
+        "муп",
+        "чзу",
+        "нуз",
+        "гкуз",
+        "гбпоу",
+        "гбук",
+    }
+)
+
 
 @dataclass
 class MatchResult:
@@ -1316,6 +1399,11 @@ def _promote_strong_name(
     sc0, idx0 = ranked[0][0], ranked[0][1]
     if _name_sc(idx0) >= org_min:
         return ranked
+    comment0 = ranked[0][2] or ""
+    if "Точный адрес" in comment0 and (
+        "Бренд совпал" in comment0 or "Ключевые токены имени покрыты" in comment0
+    ):
+        return ranked
     top_active = str(rows[idx0].get("_lpu_status") or "").strip().upper() == "АКТИВ"
     street_a = normalize_name(addr_parts.street or "", remove_stop_words=False)
     house_a = (addr_parts.house or "").lower()
@@ -1471,6 +1559,44 @@ def _rank_key(
         rating_pri = 1
     code = str(row.get("_lpu_code") or "").strip().upper()
     is_base = 1 if code and not __import__("re").search(r"-.+$", code) else 0
+    # лишние значимые слова имени сверх запроса и адреса: при равенстве score
+    # запись без «своего» лишнего слова ближе к запросу (Тонус+ vs Тонус КРОХА)
+    extra_pen = 0
+    if name_norm:
+        q_toks = set(name_norm.split())
+        addr_toks: set[str] = set()
+        if addr_parts is not None:
+            addr_blob = normalize_name(
+                " ".join(x for x in (addr_parts.city, addr_parts.street) if x),
+                remove_stop_words=False,
+            )
+            addr_toks = set(addr_blob.split())
+        # топонимы и служебные слова адреса в имени филиала — не «лишние» слова
+        own_addr = " ".join(
+            x
+            for x in (
+                str(row.get("_lpu_address") or ""),
+                str(row.get("_lpu_address_old") or ""),
+            )
+            if x
+        )
+        if own_addr:
+            addr_toks |= set(
+                normalize_name(own_addr, remove_stop_words=False).split()
+            )
+        addr_toks |= _LOCATION_WORD_TOKENS
+        row_name = normalize_name(str(row.get("_lpu_name") or ""))
+        row_toks = set(row_name.split())
+        extra_toks = {
+            t for t in row_toks if len(t) >= 4 and t not in q_toks and t not in addr_toks
+        }
+        extra_pen = -len(extra_toks)
+        # запрос с номером ЛПУ: запись с другим номером — не та точка
+        q_nums = set(_re.findall(r"\d+", name_norm))
+        if q_nums:
+            row_nums = set(_re.findall(r"\d+", row_name))
+            if not (q_nums & row_nums):
+                extra_pen -= 3
     name_l = str(row.get("_lpu_name") or "").lower()
     not_premium = 0 if "премиум" in name_l or "premium" in name_l else 1
     has_code = 1 if code else 0
@@ -1484,6 +1610,7 @@ def _rank_key(
         sc,
         status_pri,
         addr_hit,
+        extra_pen,
         prec,
         not_wrap,
         rating_pri,
@@ -1589,6 +1716,13 @@ def _collapse_org_families(
             # город из адреса в имени филиала («ЗАТО Фокино») — та самая точка
             if city_a and all(t in c_toks for t in city_a.split()):
                 asc += 25
+        # VIP/премиум-подразделение той же точки не вместо основной записи,
+        # если запрос это отделение не запрашивает
+        raw_name = str(row.get("_lpu_name") or "").lower()
+        marks = ("vip", "вип", "премиум", "premium")
+        q_low = (name_norm or "").lower()
+        if any(x in raw_name for x in marks) and not any(x in q_low for x in marks):
+            asc -= 25
         return asc
 
     def _is_base_code(idx: int) -> int:
@@ -1606,7 +1740,26 @@ def _collapse_org_families(
         pool = [it for it in items if it[0] >= fam_max - 10.0]
         if not pool:
             pool = items
-        best = max(pool, key=lambda it: (_addr_fit(it[1]), it[0], _is_base_code(it[1])))
+        def _pick_key(item: tuple[float, int, str, bool]) -> tuple:
+            street_q = normalize_name(
+                addr_parts.street or "", remove_stop_words=False
+            )
+            rk = _rank_key(item, rows, name_norm, addr_parts)
+            if street_q:
+                return (
+                    item[0],
+                    _addr_fit(item[1]),
+                    _is_base_code(item[1]),
+                    rk,
+                )
+            return (
+                item[0],
+                rk,
+                _addr_fit(item[1]),
+                _is_base_code(item[1]),
+            )
+
+        best = max(pool, key=_pick_key)
         # точный street+house у филиала с чуть меньшим score — можно взять его
         leader = max(items, key=lambda it: it[0])
         best_fit = _addr_fit(best[1])
@@ -1621,10 +1774,7 @@ def _collapse_org_families(
             chosen = best
         else:
             # иначе — лучший score в пуле с учётом адреса
-            chosen = max(
-                pool,
-                key=lambda it: (it[0], _addr_fit(it[1]), _is_base_code(it[1])),
-            )
+            chosen = max(pool, key=_pick_key)
         out.append(chosen)
         # Ветка той же семьи с почти равным score — взаимозаменяемый код:
         # голова и филиал неразличимы, оба должны попасть в «Много вариантов».
@@ -1704,6 +1854,37 @@ def _exact_name_and_place(
         )
         extra -= set(addr_blob.split())
     return not extra
+
+
+def _exact_match_place(
+    comment: str,
+    name_norm: str,
+    row: pd.Series,
+    addr_parts: AddressParts | None = None,
+    generic: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """Точный адрес и узнаваемое имя/бренд — совпадение однозначно."""
+    text = comment or ""
+    if "Точный адрес" not in text and "Точный старый адрес" not in text:
+        return False
+    if "Другой бренд" in text or "Бренд запроса не найден" in text:
+        return False
+    if _exact_name_and_place(comment, name_norm, row, addr_parts, generic):
+        return True
+    anchors = {
+        t for t in _name_anchors(name_norm, generic) if t not in _ORG_FORM_TOKENS
+    }
+    if not anchors:
+        anchors = {t for t in _name_anchors(name_norm) if t not in _ORG_FORM_TOKENS}
+    nb_tokens = set(str(row.get("_name_norm") or "").split())
+    if "№ поликлиники" in text:
+        return True
+    if "Бренд совпал" in text and any(t in nb_tokens for t in anchors):
+        return True
+    if not anchors:
+        return False
+    hit = anchors & nb_tokens
+    return bool(hit) and len(hit) / len(anchors) >= 0.5
 
 
 def _same_place(row_a: pd.Series, row_b: pd.Series) -> bool:
@@ -2175,6 +2356,27 @@ def match_one(
             alternatives_str = ""
     elif status == STATUS_FOUND:
         alternatives_str = ""
+
+    # точный адрес + узнаваемое имя/бренд — однозначное совпадение: один код,
+    # 100%, без размывания по веткам/сиблингам/чужим семьям; резервную запись
+    # не фиксируем однозначной, если рядом есть активная точка той же сети
+    if (
+        best_sc >= found_min
+        and str(row.get("_lpu_status") or "").strip().upper() == "АКТИВ"
+        and _exact_match_place(
+            best_comment, name_norm, row, addr_parts, index.generic_tokens
+        )
+    ):
+        return MatchResult(
+            status=STATUS_FOUND,
+            confidence=100.0,
+            matched_name=str(row.get("_lpu_name") or ""),
+            matched_address=matched_addr,
+            comment=comment,
+            alternatives=alternatives_str,
+            lpu_index=best_idx,
+            enrich=_enrich_from_row(row),
+        )
 
     # Несколько семей кодов при узком gap → MULTI (как Mainslab; иначе паритет падает)
     code_override = None

@@ -18,7 +18,7 @@ from src.normalize import basic_clean, normalize_name, significant_tokens
 logger = logging.getLogger(__name__)
 
 # bump при смене схемы кэша / правил дедупа / нормализации
-CACHE_VERSION = "18"
+CACHE_VERSION = "20"
 
 # Колонки сырого СПИСКА, участвующие в отпечатке и полном дедупе
 _RAW_FINGERPRINT_COLS = [

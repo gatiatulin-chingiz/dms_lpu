@@ -182,6 +182,7 @@ def export_result_workbook(
     *,
     result_sheet_name: str = "result_MI",
     result_page: pd.DataFrame | None = None,
+    contract_columns: list[str] | None = None,
 ) -> bytes:
     """
     Выгрузка как у Mainslab после PDF: один (или несколько) лист(ов) результата,
@@ -217,6 +218,8 @@ def export_result_workbook(
                     export_df.to_excel(writer, sheet_name=safe, index=False)
                     logger.info("Result-лист «%s»: %s строк", safe, len(export_df))
     data = buffer.getvalue()
+    if enriched_sheets:
+        data = _style_result_workbook(data, contract_columns)
     if result_page is not None:
         data = _append_result_page_bytes(data, result_page)
     data = _wrap_multiline_bytes(data)
@@ -242,10 +245,15 @@ def export_result_excel(
     path: str | Path | None = None,
     *,
     result_page: pd.DataFrame | None = None,
+    contract_columns: list[str] | None = None,
 ) -> bytes:
     """Fallback: чистый Excel (если нет исходного файла)."""
     return export_result_workbook(
-        sheets, path=path, result_sheet_name="result_MI", result_page=result_page
+        sheets,
+        path=path,
+        result_sheet_name="result_MI",
+        result_page=result_page,
+        contract_columns=contract_columns,
     )
 
 
@@ -625,7 +633,7 @@ _TASK_EXTENSION_TITLES = {normalize_header_cell(t) for t in TASK_EXTENSION_COLUM
 
 
 def _column_category(key: str, contract_keys: set[str]) -> str:
-    if key in contract_keys:
+    if key in contract_keys or "договор" in key:
         return "contract"
     if key in _TASK_EXTENSION_TITLES:
         return "task"
@@ -672,19 +680,83 @@ def _result_column_palette(mapping_cfg: dict) -> dict[str, PatternFill]:
 def _result_column_fills(
     columns,
     mapping_cfg: dict,
+    extra_contract: list[str] | None = None,
 ) -> tuple[dict[str, PatternFill], dict[str, PatternFill], set[str]]:
     palette = _result_column_palette(mapping_cfg)
     contract_keys = {
-        normalize_header_cell(t) for t in CONTRACT_EXTENSION_COLUMNS
+        normalize_header_cell(t)
+        for t in [*CONTRACT_EXTENSION_COLUMNS, *(extra_contract or [])]
     }
     fills: dict[str, PatternFill] = {}
     categories: set[str] = set()
     for column in columns:
         title = str(column)
+        if not title.strip():
+            continue
         category = _column_category(normalize_header_cell(title), contract_keys)
         fills[title] = palette[category]
         categories.add(category)
     return fills, palette, categories
+
+
+def _style_result_table_sheet(
+    ws,
+    mapping_cfg: dict,
+    contract_columns: list[str] | None = None,
+) -> None:
+    """Заливка таблицы результата по источнику данных и легенда справа."""
+    n_cols = ws.max_column or 0
+    if n_cols < 1 or (ws.max_row or 0) < 1:
+        return
+    columns = [
+        str(ws.cell(1, c).value) if ws.cell(1, c).value is not None else ""
+        for c in range(1, n_cols + 1)
+    ]
+    if not any(t.strip() for t in columns):
+        return
+    fills, palette, categories = _result_column_fills(
+        columns, mapping_cfg, extra_contract=contract_columns
+    )
+    n_rows = ws.max_row or 1
+    for idx, title in enumerate(columns, 1):
+        if title not in fills:
+            continue
+        fill = fills[title]
+        width = _RESULT_COL_WIDTHS.get(title)
+        if width:
+            ws.column_dimensions[get_column_letter(idx)].width = width
+        for r in range(1, n_rows + 1):
+            ws.cell(r, idx).fill = fill
+    entries = _build_legend_entries(
+        fill_enrich=palette["directory"],
+        fill_tech=palette["matching"],
+        fill_task=palette["task"],
+        fill_contract=palette["contract"],
+        used_enrich="directory" in categories,
+        used_tech="matching" in categories,
+        used_task="task" in categories,
+        used_contract="contract" in categories,
+    )
+    _write_legend(ws, 1, n_cols + 2, entries)
+
+
+def _style_result_workbook(
+    data: bytes,
+    contract_columns: list[str] | None = None,
+) -> bytes:
+    bio = BytesIO(data)
+    try:
+        wb = load_workbook(bio)
+    except Exception:  # noqa: BLE001
+        logger.exception("Не удалось открыть workbook для оформления result-листов")
+        return data
+    mapping_cfg = load_column_mapping()
+    for ws in wb.worksheets:
+        _style_result_table_sheet(ws, mapping_cfg, contract_columns)
+    ensure_visible_sheet(wb)
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
 
 
 def _write_legend(
