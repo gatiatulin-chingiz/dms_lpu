@@ -431,7 +431,7 @@ def _dedupe_pdf_header_rows(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _extract_pdf_page_tables(page) -> list[list[list]]:
-    """Несколько стратегий extract_tables — берём непустые."""
+    """Стратегии extract_tables по приоритету — берём первую непустую."""
     settings_list = [
         {
             "vertical_strategy": "lines",
@@ -450,9 +450,9 @@ def _extract_pdf_page_tables(page) -> list[list[list]]:
             "horizontal_strategy": "lines_strict",
         },
     ]
-    seen: set[tuple] = set()
-    out: list[list[list]] = []
     for settings in settings_list:
+        seen: set[tuple] = set()
+        out: list[list[list]] = []
         try:
             tables = page.extract_tables(table_settings=settings) or []
         except Exception:  # noqa: BLE001
@@ -465,14 +465,16 @@ def _extract_pdf_page_tables(page) -> list[list[list]]:
                 continue
             seen.add(key)
             out.append(table)
+        if out:
+            return out
     # fallback без настроек
-    if not out:
-        try:
-            for table in page.extract_tables() or []:
-                if table and len(table) >= 2:
-                    out.append(table)
-        except Exception:  # noqa: BLE001
-            pass
+    out = []
+    try:
+        for table in page.extract_tables() or []:
+            if table and len(table) >= 2:
+                out.append(table)
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import pandas as pd
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Color, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -152,12 +152,23 @@ def format_worksheet(ws) -> None:
     force_black_fonts(ws)
 
 
+def ensure_visible_sheet(wb) -> None:
+    """openpyxl не сохраняет книгу без единого видимого листа."""
+    if any(ws.sheet_state == "visible" for ws in wb.worksheets):
+        return
+    if wb.worksheets:
+        wb.worksheets[0].sheet_state = "visible"
+    else:
+        wb.create_sheet("Результат")
+
+
 def _wrap_multiline_bytes(data: bytes) -> bytes:
     bio = BytesIO(data)
     try:
         wb = load_workbook(bio)
     except Exception:  # noqa: BLE001
         return data
+    ensure_visible_sheet(wb)
     for ws in wb.worksheets:
         format_worksheet(ws)
     out = BytesIO()
@@ -177,25 +188,34 @@ def export_result_workbook(
     без исходного PDF/шаблона. Плюс наша страница Result_Service_Lab, если передана.
     """
     buffer = BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        if len(enriched_sheets) == 1:
-            name, df = next(iter(enriched_sheets.items()))
-            export_df = _prepare_result_export_df(df)
-            export_df.to_excel(
-                writer, sheet_name=_safe_sheet_name(result_sheet_name), index=False
-            )
-            logger.info(
-                "Result-лист «%s» (%s): %s строк",
-                result_sheet_name,
-                name,
-                len(export_df),
-            )
-        else:
-            for name, df in enriched_sheets.items():
+    if not enriched_sheets:
+        # ExcelWriter с нулём листов падает на сохранении (no visible sheet)
+        wb_empty = Workbook()
+        wb_empty.active.title = _safe_sheet_name(result_sheet_name)
+        wb_empty.save(buffer)
+        logger.warning(
+            "Нет листов с результатом — создан пустой лист «%s»", result_sheet_name
+        )
+    else:
+        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+            if len(enriched_sheets) == 1:
+                name, df = next(iter(enriched_sheets.items()))
                 export_df = _prepare_result_export_df(df)
-                safe = _safe_sheet_name(f"result_MI_{name}")
-                export_df.to_excel(writer, sheet_name=safe, index=False)
-                logger.info("Result-лист «%s»: %s строк", safe, len(export_df))
+                export_df.to_excel(
+                    writer, sheet_name=_safe_sheet_name(result_sheet_name), index=False
+                )
+                logger.info(
+                    "Result-лист «%s» (%s): %s строк",
+                    result_sheet_name,
+                    name,
+                    len(export_df),
+                )
+            else:
+                for name, df in enriched_sheets.items():
+                    export_df = _prepare_result_export_df(df)
+                    safe = _safe_sheet_name(f"result_MI_{name}")
+                    export_df.to_excel(writer, sheet_name=safe, index=False)
+                    logger.info("Result-лист «%s»: %s строк", safe, len(export_df))
     data = buffer.getvalue()
     if result_page is not None:
         data = _append_result_page_bytes(data, result_page)
@@ -514,6 +534,7 @@ def export_filled_zadanie(
         write_result_page_sheet(
             wb, result_page, mapping_cfg, legend_entries=legend_entries
         )
+    ensure_visible_sheet(wb)
     wb.save(out)
     data = _wrap_multiline_bytes(out.getvalue())
     if path is not None:
@@ -766,6 +787,7 @@ def _append_result_page_bytes(data: bytes, df: pd.DataFrame) -> bytes:
         logger.exception("Не удалось открыть workbook для Result_Service_Lab")
         return data
     write_result_page_sheet(wb, df, load_column_mapping())
+    ensure_visible_sheet(wb)
     out = BytesIO()
     wb.save(out)
     return out.getvalue()
