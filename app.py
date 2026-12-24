@@ -168,20 +168,6 @@ def _save_upload(uploaded, dest_dir: Path, max_mb: int) -> Path:
     return path
 
 
-def _query_result_token() -> str | None:
-    try:
-        value = st.query_params.get("result")
-    except Exception:  # noqa: BLE001
-        try:
-            values = st.experimental_get_query_params().get("result")
-        except Exception:  # noqa: BLE001
-            return None
-        value = values[0] if isinstance(values, list) and values else None
-    if isinstance(value, list):
-        value = value[0] if value else None
-    return str(value) if value else None
-
-
 def _init_state() -> None:
     defaults = {
         "session_id": secrets.token_hex(8),
@@ -351,7 +337,7 @@ def _download_button(token: str, meta: dict[str, Any]) -> None:
     )
 
 
-def _render_result(meta: dict[str, Any], token: str | None, *, share: bool) -> None:
+def _render_result(meta: dict[str, Any], token: str | None) -> None:
     s = meta.get("stats") or {}
     total = int(s.get("total", 0) or 0)
     found = int(s.get("found", 0) or 0)
@@ -377,18 +363,11 @@ def _render_result(meta: dict[str, Any], token: str | None, *, share: bool) -> N
                 expires_text = time.strftime("%d.%m.%Y %H:%M", time.localtime(float(expires)))
             except Exception:  # noqa: BLE001
                 expires_text = ""
-        if not share:
-            st.caption(
-                "Файл результата хранится на сервере ограниченное время"
-                + (f" (до {expires_text})" if expires_text else "")
-                + "."
-            )
-            with st.expander("Поделиться результатом с коллегой"):
-                st.caption(
-                    "Отправьте коллеге ссылку на это приложение с параметром "
-                    "`result` — он сможет скачать тот же файл без повторной сверки."
-                )
-                st.code(f"?result={token}", language=None)
+        st.caption(
+            "Файл результата хранится на сервере ограниченное время"
+            + (f" (до {expires_text})" if expires_text else "")
+            + "."
+        )
     else:
         st.info(
             "Excel-файл результата не сформирован: в задании не нашлось "
@@ -435,30 +414,7 @@ def _render_result(meta: dict[str, Any], token: str | None, *, share: bool) -> N
                 st.text(str(row))
 
 
-def _render_share_page(token: str) -> None:
-    st.title("Сверка ЛПУ — результат по ссылке")
-    if not runtime.valid_token(token):
-        st.error("Ссылка на результат некорректна.")
-        st.stop()
-    path = runtime.result_path(token)
-    meta = runtime.read_json(runtime.result_meta_path(token))
-    if not path.is_file() or not isinstance(meta, dict):
-        st.error("Результат не найден или уже удалён по сроку хранения.")
-        st.stop()
-    expires = meta.get("expires_at")
-    if expires and float(expires) <= time.time():
-        st.error("Срок хранения результата истёк.")
-        st.stop()
-    get_manager().protect_result(token)
-    _render_result(meta, token, share=True)
-    st.stop()
-
-
 _init_state()
-
-_share_token = _query_result_token()
-if _share_token:
-    _render_share_page(_share_token)
 
 st.title("Сверка ЛПУ")
 st.caption("Загрузите задание — остальное система сделает сама.")
@@ -664,5 +620,4 @@ if st.session_state.result_meta:
     _render_result(
         st.session_state.result_meta,
         st.session_state.result_token,
-        share=False,
     )
