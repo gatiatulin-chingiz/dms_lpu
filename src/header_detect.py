@@ -299,7 +299,9 @@ def map_columns_from_header(
             if key in mapping:
                 mapping[key] = col
         if not mapping.get("variant"):
-            mapping["variant"] = find_header_column_by_anchors(usable, "variant")
+            used = {c for c in mapping.values() if c}
+            free = [c for c in usable if c not in used]
+            mapping["variant"] = find_header_column_by_anchors(free, "variant")
         conf = (
             sum(role_scores.values()) / len(role_scores) if role_scores else 0.0
         )
@@ -406,7 +408,10 @@ def detect_header_and_map(
         # название/адрес распознаны, низкое среднее из-за отсутствия
         # второстепенных ролей (код, ВМП, город) — не повод для предупреждения
         has_name = bool(mapping.get("name") or mapping.get("name_and_address"))
-        needs = header_score < min_score or not has_name
+        has_addr = bool(mapping.get("address") or mapping.get("name_and_address"))
+        # без явной шапки роли могут быть уверенно распознаны по значениям
+        confident_content = has_name and has_addr and col_conf >= 0.75
+        needs = (header_score < min_score and not confident_content) or not has_name
     else:
         needs = header_score < min_score or col_conf < 0.65
         if not (mapping.get("name_short") or mapping.get("name_full")):

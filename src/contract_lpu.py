@@ -961,6 +961,7 @@ def build_contract_index(
     normalizer: Any = None,
     file_hash: str = "",
     force_rebuild: bool = False,
+    persist_cache: bool = True,
 ) -> ContractIndex | None:
     """Готовит (с кэшем нормализации) индекс договора."""
     if contract_df is None or len(contract_df) == 0:
@@ -980,6 +981,7 @@ def build_contract_index(
             "_lpu_address": "_contract_address",
             "_lpu_code": "_contract_code",
         },
+        persist_cache=persist_cache,
     )
     if "_contract_variant" not in prepared.columns:
         if "_contract_variant" in contract_df.columns and len(contract_df) == len(prepared):

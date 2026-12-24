@@ -100,6 +100,84 @@ def cache_exists(key: str) -> bool:
     return _meta_path(key).exists() and _data_path(key).exists()
 
 
+def _normalizer_mode(normalizer: AddressNormalizer | None) -> str:
+    if normalizer is not None and hasattr(normalizer, "is_configured"):
+        return "ahunter" if normalizer.is_configured else "stub"  # type: ignore[attr-defined]
+    return "stub"
+
+
+def canonical_cache_key(file_hash: str, mode: str) -> str:
+    """Ключ постоянного кэша справочника из образа/registry по hash файла."""
+    return cache_key(f"file:{file_hash}", mode, prefix="canonical")
+
+
+def load_canonical_cache(
+    file_hash: str,
+    normalizer: AddressNormalizer | None = None,
+) -> tuple[pd.DataFrame, str, dict[str, Any]] | None:
+    if not file_hash:
+        return None
+    mode = _normalizer_mode(normalizer)
+    key = canonical_cache_key(file_hash, mode)
+    meta = load_meta(key)
+    if not meta:
+        return None
+    if (
+        meta.get("cache_prefix") != "canonical"
+        or meta.get("file_hash") != file_hash
+        or str(meta.get("cache_version")) != CACHE_VERSION
+    ):
+        return None
+    cached = load_cache(key)
+    if cached is None:
+        return None
+    return cached, key, meta
+
+
+def save_canonical_cache(
+    file_hash: str,
+    prepared: pd.DataFrame,
+    *,
+    normalizer: AddressNormalizer | None = None,
+    meta: dict[str, Any] | None = None,
+) -> str:
+    mode = _normalizer_mode(normalizer)
+    key = canonical_cache_key(file_hash, mode)
+    payload = {
+        **(meta or {}),
+        "file_hash": file_hash,
+        "mode": mode,
+        "cache_version": CACHE_VERSION,
+        "cache_prefix": "canonical",
+    }
+    save_cache(key, prepared, payload)
+    prune_canonical_cache(keep_key=key)
+    return key
+
+
+def prune_canonical_cache(*, keep_key: str) -> int:
+    """Оставляет только актуальный справочник из образа, старые версии удаляет."""
+    folder = Path(CACHE_DIR)
+    if not folder.exists():
+        return 0
+    keep_names = {
+        _meta_path(keep_key).name,
+        _data_path(keep_key).name,
+    }
+    removed = 0
+    for path in list(folder.glob("*.meta.json")) + list(folder.glob("*.parquet")):
+        if path.name in keep_names:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+        removed += 1
+    if removed:
+        logger.info("Удалены устаревшие кэши справочника: %s", removed)
+    return removed
+
+
 def load_meta(key: str) -> dict[str, Any] | None:
     path = _meta_path(key)
     if not path.exists():
@@ -342,6 +420,7 @@ def get_or_build_lpu_cache(
     cache_prefix: str = "",
     skip_dedup: bool = False,
     fallback_columns: dict[str, str] | None = None,
+    persist_cache: bool = True,
 ) -> tuple[pd.DataFrame, str, bool]:
     """
     Кэш по отпечатку сырой таблицы (число строк + ячейки).
@@ -354,31 +433,33 @@ def get_or_build_lpu_cache(
     листа «ЛПУ из договора»).
     skip_dedup=True — не схлопывать строки (в договоре один код встречается
     много раз: разные варианты/доступы/даты — это не дубли).
+    persist_cache=False — не читать и не писать диск (пользовательский
+    справочник живёт только внутри процесса-задачи и исчезает с его выходом).
     """
     normalizer = normalizer or get_address_normalizer()
-    if hasattr(normalizer, "is_configured"):
-        mode = "ahunter" if normalizer.is_configured else "stub"  # type: ignore[attr-defined]
-    else:
-        mode = "stub"
+    mode = _normalizer_mode(normalizer)
 
-    fp = raw_table_fingerprint(df)
-    key = cache_key(fp, mode, prefix=cache_prefix)
+    fp = ""
+    key = ""
+    if persist_cache:
+        fp = raw_table_fingerprint(df)
+        key = cache_key(fp, mode, prefix=cache_prefix)
 
-    if not force_rebuild:
-        meta = load_meta(key)
-        cached = load_cache(key)
-        if (
-            cached is not None
-            and meta is not None
-            and meta.get("raw_fingerprint") == fp
-            and int(meta.get("row_count_raw", -1)) == len(df)
-        ):
-            logger.info(
-                "Кэш hit: raw_fingerprint=%s… rows=%s",
-                fp[:8],
-                len(df),
-            )
-            return cached, key, True
+        if not force_rebuild:
+            meta = load_meta(key)
+            cached = load_cache(key)
+            if (
+                cached is not None
+                and meta is not None
+                and meta.get("raw_fingerprint") == fp
+                and int(meta.get("row_count_raw", -1)) == len(df)
+            ):
+                logger.info(
+                    "Кэш hit: raw_fingerprint=%s… rows=%s",
+                    fp[:8],
+                    len(df),
+                )
+                return cached, key, True
 
     if skip_dedup:
         deduped = df.copy()
@@ -407,22 +488,23 @@ def get_or_build_lpu_cache(
     prepared = prepare_lpu_dataframe(
         filtered, normalizer=normalizer, fallback_columns=fallback_columns
     )
-    save_cache(
-        key,
-        prepared,
-        meta={
-            "file_hash": file_hash or "",
-            "mode": mode,
-            "cache_version": CACHE_VERSION,
-            "cache_prefix": cache_prefix,
-            "skip_dedup": skip_dedup,
-            "fallback_columns": dict(fallback_columns or {}),
-            "raw_fingerprint": fp,
-            "row_count_raw": len(df),
-            "row_count_deduped": len(deduped),
-            "row_count_status_filtered": len(filtered),
-            "dedup_stats": dedup_stats,
-            "status_filter_stats": status_stats,
-        },
-    )
+    if persist_cache:
+        save_cache(
+            key,
+            prepared,
+            meta={
+                "file_hash": file_hash or "",
+                "mode": mode,
+                "cache_version": CACHE_VERSION,
+                "cache_prefix": cache_prefix,
+                "skip_dedup": skip_dedup,
+                "fallback_columns": dict(fallback_columns or {}),
+                "raw_fingerprint": fp,
+                "row_count_raw": len(df),
+                "row_count_deduped": len(deduped),
+                "row_count_status_filtered": len(filtered),
+                "dedup_stats": dedup_stats,
+                "status_filter_stats": status_stats,
+            },
+        )
     return prepared, key, False

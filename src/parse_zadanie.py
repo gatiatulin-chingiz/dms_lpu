@@ -105,6 +105,20 @@ def load_zadanie(
     идут: они попадают в contract_sheets и используются как второй барьер.
     """
     tables = read_tables(path=path, file_obj=file_obj, filename=filename)
+    return zadanie_from_tables(
+        tables,
+        source_name=filename or str(path or ""),
+        include_result_sheets=include_result_sheets,
+    )
+
+
+def zadanie_from_tables(
+    tables: list[SheetTable],
+    *,
+    source_name: str = "",
+    include_result_sheets: bool = False,
+) -> ZadanieDocument:
+    """Собирает ЗАДАНИЕ из уже прочитанных листов (без повторного чтения)."""
     sheets: list[ZadanieSheet] = []
     contract_sheets: list[SheetTable] = []
     for table in tables:
@@ -162,7 +176,7 @@ def load_zadanie(
             )
     return ZadanieDocument(
         sheets=sheets,
-        source_name=filename or str(path or ""),
+        source_name=source_name,
         contract_sheets=contract_sheets,
     )
 
@@ -337,8 +351,16 @@ def materialize_sheet(
             vmps.append("")
             variants.append("")
             continue
-        name = _cell(r, src_col(idx, name_col))
-        addr = _cell(r, src_col(idx, addr_col))
+        name_src = src_col(idx, name_col)
+        addr_src = src_col(idx, addr_col)
+        name = _cell(r, name_src)
+        addr = _cell(r, addr_src)
+        if name_src and addr_src and name_src == addr_src and (name or addr):
+            combined_same = name or addr
+            n2, a2 = split_name_and_address(combined_same)
+            if a2:
+                name = n2 or name
+                addr = a2
         if combined_col:
             combined = _cell(r, src_col(idx, combined_col))
             if combined:

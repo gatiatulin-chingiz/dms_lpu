@@ -101,6 +101,7 @@ class PipelineResult:
     stats: RunStats
     result_bytes: bytes | None = None
     result_page: pd.DataFrame | None = None
+    result_path: str | None = None
 
 
 def _sheet_has_name_address(df: pd.DataFrame, mapping: dict | None) -> bool:
@@ -244,7 +245,7 @@ def _forward_result_columns(
 
 def run_matching(
     z_doc: ZadanieDocument,
-    lpu_df: pd.DataFrame,
+    lpu_df: pd.DataFrame | None,
     *,
     lpu_hash: str = "",
     force_rebuild: bool = False,
@@ -253,13 +254,24 @@ def run_matching(
     should_stop: Callable[[], bool] | None = None,
     source_xlsx_name: str = "",
     source_bytes: bytes | None = None,
+    source_path: Any | None = None,
+    result_path: Any | None = None,
     contract_df: pd.DataFrame | None = None,
     contract_hash: str = "",
+    lpu_prepared: pd.DataFrame | None = None,
+    lpu_prepared_from_cache: bool = False,
+    lpu_cache_key: str = "",
+    lpu_rows_raw: int | None = None,
+    persist_lpu_cache: bool = True,
+    persist_contract_cache: bool = True,
 ) -> PipelineResult:
     """Сверка всех листов ТЗ со СПИСКОМ. progress_callback(done, total, sheet_name).
 
     contract_df — строки листа(ов) «ЛПУ из договора» (второй барьер). Если не
     передан, в результате колонка «ЛПУ в текущем договоре» = «Договор не подгружен».
+    result_path — писать готовый Excel сразу в файл (без bytes в памяти).
+    lpu_prepared — уже нормализованный справочник (например, из постоянного кэша).
+    persist_lpu_cache=False — не сохранять пользовательский справочник на диск.
     """
     overrides = overrides or {}
     cfg = load_matching_config()
@@ -272,12 +284,17 @@ def run_matching(
     else:
         cache_mode = "stub"
 
-    prepared, _key, from_cache = get_or_build_lpu_cache(
-        lpu_df,
-        file_hash=lpu_hash,
-        force_rebuild=force_rebuild,
-        normalizer=normalizer,
-    )
+    if lpu_prepared is not None:
+        prepared = lpu_prepared
+        from_cache = lpu_prepared_from_cache
+    else:
+        prepared, _key, from_cache = get_or_build_lpu_cache(
+            lpu_df,  # type: ignore[arg-type]
+            file_hash=lpu_hash,
+            force_rebuild=force_rebuild,
+            normalizer=normalizer,
+            persist_cache=persist_lpu_cache,
+        )
     if should_stop and should_stop():
         raise InterruptedError("Остановлено пользователем")
     # индекс строится один раз на прогон, а не на каждый лист ТЗ
@@ -292,6 +309,7 @@ def run_matching(
         normalizer=normalizer,
         file_hash=contract_hash,
         force_rebuild=force_rebuild,
+        persist_cache=persist_contract_cache,
     )
     if should_stop and should_stop():
         raise InterruptedError("Остановлено пользователем")
@@ -310,7 +328,11 @@ def run_matching(
         lpu_cache_mode=cache_mode,
         lpu_from_cache=from_cache,
         lpu_rows_prepared=len(prepared),
-        lpu_rows_raw=len(lpu_df),
+        lpu_rows_raw=(
+            lpu_rows_raw
+            if lpu_rows_raw is not None
+            else (len(lpu_df) if lpu_df is not None else len(prepared))
+        ),
         normalization_version=str(cfg.get("normalization_version") or ""),
         contract_columns=contract_cols,
     )
@@ -472,25 +494,40 @@ def run_matching(
         contract_present=contract_index is not None,
     )
     name_l = (source_xlsx_name or "").lower()
-    if source_bytes and name_l.endswith((".xlsx", ".xlsm")):
+    summary_rows = stats.metadata_rows()
+    summary_warnings = list(stats.warnings)
+    source_obj = source_path if source_path is not None else source_bytes
+    export_kwargs = {
+        "result_path": result_path,
+        "summary_rows": summary_rows,
+        "summary_warnings": summary_warnings,
+    }
+    if source_obj is not None and name_l.endswith((".xlsx", ".xlsm")):
         result_bytes = export_filled_zadanie(
-            source_bytes, sheet_payloads, result_page=result_page
+            source_obj,
+            sheet_payloads,
+            result_page=result_page,
+            **export_kwargs,
         )
     elif name_l.endswith(".pdf"):
         result_bytes = export_result_workbook(
             result_sheets,
             result_page=result_page,
             contract_columns=contract_cols,
+            **export_kwargs,
         )
     elif result_sheets:
         result_bytes = export_result_excel(
             result_sheets,
             result_page=result_page,
             contract_columns=contract_cols,
+            **export_kwargs,
         )
 
-    if result_bytes:
-        result_bytes = _append_summary_sheet(result_bytes, stats)
+    written_path: str | None = None
+    if result_bytes == b"" and result_path is not None:
+        written_path = str(result_path)
+        result_bytes = None
 
     return PipelineResult(
         sheets=result_sheets,
@@ -498,6 +535,7 @@ def run_matching(
         stats=stats,
         result_bytes=result_bytes,
         result_page=result_page,
+        result_path=written_path,
     )
 
 

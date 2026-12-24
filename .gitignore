@@ -14,3 +14,5 @@ venv/
 dist/
 build/
 *.egg-info/
+/tmp*
+/pip-*/

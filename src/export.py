@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 from copy import copy
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import pandas as pd
 from openpyxl import Workbook, load_workbook
@@ -176,6 +177,93 @@ def _wrap_multiline_bytes(data: bytes) -> bytes:
     return out.getvalue()
 
 
+def _write_summary_sheet(
+    wb,
+    summary_rows: Sequence[Any] | None,
+    summary_warnings: Sequence[str] | None = None,
+) -> None:
+    title = "Сводка"
+    if title in wb.sheetnames:
+        wb.remove(wb[title])
+    ws = wb.create_sheet(title, 0)
+    ws.append(["Параметр", "Значение"])
+    for row in summary_rows or []:
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            ws.append([str(row[0]), "" if row[1] is None else str(row[1])])
+        else:
+            ws.append(["", str(row)])
+    for warning in summary_warnings or []:
+        ws.append(["Предупреждение", str(warning)])
+
+
+def _write_df_to_ws(ws, df: pd.DataFrame) -> None:
+    ws.append([str(c) for c in df.columns])
+    for values in df.itertuples(index=False, name=None):
+        cells: list[Any] = []
+        for value in values:
+            if value is None:
+                cells.append(None)
+                continue
+            if isinstance(value, float) and math.isnan(value):
+                cells.append(None)
+                continue
+            if hasattr(value, "item"):
+                try:
+                    value = value.item()
+                except Exception:  # noqa: BLE001
+                    pass
+            if isinstance(value, float) and math.isnan(value):
+                cells.append(None)
+                continue
+            cells.append(value)
+        ws.append(cells)
+
+
+def _save_workbook(
+    wb,
+    *,
+    path: str | Path | None = None,
+    result_path: str | Path | None = None,
+) -> bytes:
+    if result_path is not None:
+        target = Path(result_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp")
+        try:
+            wb.save(tmp)
+            os.replace(tmp, target)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+        logger.info("Файл результата сохранён: %s", target)
+        if path is not None and Path(path) != target:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(target.read_bytes())
+        return b""
+    out = BytesIO()
+    wb.save(out)
+    data = out.getvalue()
+    if path is not None:
+        Path(path).write_bytes(data)
+        logger.info("Файл сохранён: %s", path)
+    return data
+
+
+def _finalize_workbook(
+    wb,
+    *,
+    path: str | Path | None,
+    result_path: str | Path | None,
+) -> bytes:
+    ensure_visible_sheet(wb)
+    for ws in wb.worksheets:
+        format_worksheet(ws)
+    return _save_workbook(wb, path=path, result_path=result_path)
+
+
 def export_result_workbook(
     enriched_sheets: Mapping[str, pd.DataFrame],
     path: str | Path | None = None,
@@ -183,49 +271,42 @@ def export_result_workbook(
     result_sheet_name: str = "result_MI",
     result_page: pd.DataFrame | None = None,
     contract_columns: list[str] | None = None,
+    result_path: str | Path | None = None,
+    summary_rows: Sequence[Any] | None = None,
+    summary_warnings: Sequence[str] | None = None,
 ) -> bytes:
     """
     Выгрузка как у Mainslab после PDF: один (или несколько) лист(ов) результата,
     без исходного PDF/шаблона. Плюс наша страница Result_Service_Lab, если передана.
+    Вся книга собирается и оформляется в один проход.
     """
-    buffer = BytesIO()
+    mapping_cfg = load_column_mapping()
+    wb = Workbook()
+    default_ws = wb.active
     if not enriched_sheets:
-        # ExcelWriter с нулём листов падает на сохранении (no visible sheet)
-        wb_empty = Workbook()
-        wb_empty.active.title = _safe_sheet_name(result_sheet_name)
-        wb_empty.save(buffer)
+        default_ws.title = _safe_sheet_name(result_sheet_name)
         logger.warning(
             "Нет листов с результатом — создан пустой лист «%s»", result_sheet_name
         )
     else:
-        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-            if len(enriched_sheets) == 1:
-                name, df = next(iter(enriched_sheets.items()))
-                export_df = _prepare_result_export_df(df)
-                export_df.to_excel(
-                    writer, sheet_name=_safe_sheet_name(result_sheet_name), index=False
-                )
-                logger.info(
-                    "Result-лист «%s» (%s): %s строк",
-                    result_sheet_name,
-                    name,
-                    len(export_df),
-                )
-            else:
-                for name, df in enriched_sheets.items():
-                    export_df = _prepare_result_export_df(df)
-                    safe = _safe_sheet_name(f"result_MI_{name}")
-                    export_df.to_excel(writer, sheet_name=safe, index=False)
-                    logger.info("Result-лист «%s»: %s строк", safe, len(export_df))
-    data = buffer.getvalue()
-    if enriched_sheets:
-        data = _style_result_workbook(data, contract_columns)
+        first = True
+        for name, df in enriched_sheets.items():
+            export_df = _prepare_result_export_df(df)
+            safe = _safe_sheet_name(
+                result_sheet_name if len(enriched_sheets) == 1 else f"result_MI_{name}"
+            )
+            ws = default_ws if first else wb.create_sheet(safe)
+            if first:
+                ws.title = safe
+                first = False
+            _write_df_to_ws(ws, export_df)
+            _style_result_table_sheet(ws, mapping_cfg, contract_columns)
+            logger.info("Result-лист «%s»: %s строк", safe, len(export_df))
     if result_page is not None:
-        data = _append_result_page_bytes(data, result_page)
-    data = _wrap_multiline_bytes(data)
-    if path is not None:
-        Path(path).write_bytes(data)
-        logger.info("Файл сохранён: %s", path)
+        write_result_page_sheet(wb, result_page, mapping_cfg)
+    if summary_rows is not None or summary_warnings:
+        _write_summary_sheet(wb, summary_rows, summary_warnings)
+    data = _finalize_workbook(wb, path=path, result_path=result_path)
     return data
 
 
@@ -246,6 +327,9 @@ def export_result_excel(
     *,
     result_page: pd.DataFrame | None = None,
     contract_columns: list[str] | None = None,
+    result_path: str | Path | None = None,
+    summary_rows: Sequence[Any] | None = None,
+    summary_warnings: Sequence[str] | None = None,
 ) -> bytes:
     """Fallback: чистый Excel (если нет исходного файла)."""
     return export_result_workbook(
@@ -254,6 +338,9 @@ def export_result_excel(
         result_sheet_name="result_MI",
         result_page=result_page,
         contract_columns=contract_columns,
+        result_path=result_path,
+        summary_rows=summary_rows,
+        summary_warnings=summary_warnings,
     )
 
 
@@ -292,6 +379,9 @@ def export_filled_zadanie(
     path: str | Path | None = None,
     *,
     result_page: pd.DataFrame | None = None,
+    result_path: str | Path | None = None,
+    summary_rows: Sequence[Any] | None = None,
+    summary_warnings: Sequence[str] | None = None,
 ) -> bytes:
     """
     Копирует исходный ЗАДАНИЕ и дописывает/заполняет колонки сверки.
@@ -537,17 +627,13 @@ def export_filled_zadanie(
     for ws, row, col in legend_slots:
         _write_legend(ws, row, col, legend_entries)
 
-    out = BytesIO()
     if result_page is not None:
         write_result_page_sheet(
             wb, result_page, mapping_cfg, legend_entries=legend_entries
         )
-    ensure_visible_sheet(wb)
-    wb.save(out)
-    data = _wrap_multiline_bytes(out.getvalue())
-    if path is not None:
-        Path(path).write_bytes(data)
-        logger.info("Файл сохранён: %s", path)
+    if summary_rows is not None or summary_warnings:
+        _write_summary_sheet(wb, summary_rows, summary_warnings)
+    data = _finalize_workbook(wb, path=path, result_path=result_path)
     return data
 
 

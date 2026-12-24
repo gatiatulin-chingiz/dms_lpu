@@ -16,7 +16,7 @@ services:
       resources:
         limits:
           cpus: '2'
-          memory: 2048M
+          memory: ${APP_MEMORY_LIMIT:-2048M}
     environment:
       AHUNTER_URL: ${AHUNTER_URL:-}
       AHUNTER_API_KEY: ${AHUNTER_API_KEY:-}
@@ -24,6 +24,26 @@ services:
       # Dockerfile). Путь из config/sources.yaml (volume dms_lpu_cache) остаётся
       # запасным; перекрывается переменной LPU_DEFAULT_PATH.
       LPU_DEFAULT_PATH: ${LPU_DEFAULT_PATH:-/home/model_user/model/reference/lpu_list.xls}
+      # Очередь и изоляция задач: одна задача — один подпроцесс, память
+      # освобождается при его выходе. Лимиты можно поднять через переменные
+      # окружения без правок образа.
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
+      MAX_ACTIVE_JOBS_PER_SESSION: ${MAX_ACTIVE_JOBS_PER_SESSION:-1}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      JOB_TIMEOUT_SEC: ${JOB_TIMEOUT_SEC:-1800}
+      JOB_MEMORY_LIMIT_MB: ${JOB_MEMORY_LIMIT_MB:-1400}
+      RESULT_TTL_HOURS: ${RESULT_TTL_HOURS:-24}
+      RESULTS_MAX_MB: ${RESULTS_MAX_MB:-500}
+      MIN_FREE_DISK_MB: ${MIN_FREE_DISK_MB:-200}
+      UPLOAD_TTL_HOURS: ${UPLOAD_TTL_HOURS:-12}
+      COLLECT_INTERVAL_SEC: ${COLLECT_INTERVAL_SEC:-60}
+      # Ограничение арен glibc и потоков численных библиотек — меньше
+      # фрагментации и пиков RSS в контейнере.
+      MALLOC_ARENA_MAX: '2'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
     healthcheck:
       test:
         - CMD
