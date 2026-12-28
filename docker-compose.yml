@@ -15,8 +15,11 @@ services:
         window: 60s
       resources:
         limits:
-          cpus: '2'
-          memory: ${APP_MEMORY_LIMIT:-2048M}
+          # Расчёт от замера одной сверки (~480 строк): 197 с при ровно одном
+          # ядре и пике RSS worker ~530 МБ. 4 параллельные задачи = 4 ядра
+          # работы + запас на интерфейс Streamlit.
+          cpus: '6'
+          memory: ${APP_MEMORY_LIMIT:-4096M}
     environment:
       AHUNTER_URL: ${AHUNTER_URL:-}
       AHUNTER_API_KEY: ${AHUNTER_API_KEY:-}
@@ -27,14 +30,18 @@ services:
       # Очередь и изоляция задач: одна задача — один подпроцесс, память
       # освобождается при его выходе. Лимиты можно поднять через переменные
       # окружения без правок образа.
-      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
+      # MAX_CONCURRENT_JOBS согласован с limits.cpus: задача берёт одно ядро,
+      # поэтому 4 слота на 6 ядрах оставляют запас интерфейсу.
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-4}
       MAX_ACTIVE_JOBS_PER_SESSION: ${MAX_ACTIVE_JOBS_PER_SESSION:-1}
-      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-30}
       JOB_TIMEOUT_SEC: ${JOB_TIMEOUT_SEC:-1800}
-      JOB_MEMORY_LIMIT_MB: ${JOB_MEMORY_LIMIT_MB:-1400}
+      # Пик RSS реальной сверки ~530 МБ; 900 МБ дают запас, но удерживают
+      # 4 задачи внутри лимита контейнера (4 x 900 = 3.6 ГБ).
+      JOB_MEMORY_LIMIT_MB: ${JOB_MEMORY_LIMIT_MB:-900}
       RESULT_TTL_HOURS: ${RESULT_TTL_HOURS:-24}
-      RESULTS_MAX_MB: ${RESULTS_MAX_MB:-500}
-      MIN_FREE_DISK_MB: ${MIN_FREE_DISK_MB:-200}
+      RESULTS_MAX_MB: ${RESULTS_MAX_MB:-2000}
+      MIN_FREE_DISK_MB: ${MIN_FREE_DISK_MB:-1000}
       UPLOAD_TTL_HOURS: ${UPLOAD_TTL_HOURS:-12}
       COLLECT_INTERVAL_SEC: ${COLLECT_INTERVAL_SEC:-60}
       # Ограничение арен glibc и потоков численных библиотек — меньше
