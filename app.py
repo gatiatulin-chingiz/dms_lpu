@@ -191,6 +191,122 @@ def _clear_result_state() -> None:
     st.session_state.run_notice_detail = None
 
 
+
+def _fmt_mb(value: float | None) -> str:
+    if value is None:
+        return "—"
+    return f"{value:,.0f} МБ".replace(",", " ")
+
+
+def _fmt_percent(value: float | None) -> str:
+    if value is None:
+        return "—"
+    return f"{value:.0f}%"
+
+
+def _fmt_cores(value: float | None) -> str:
+    if value is None:
+        return "—"
+    if abs(value - round(value)) <= 0.005:
+        n = int(round(value))
+        mod10 = n % 10
+        mod100 = n % 100
+        if 11 <= mod100 <= 14:
+            word = "ядер"
+        elif mod10 == 1:
+            word = "ядро"
+        elif 2 <= mod10 <= 4:
+            word = "ядра"
+        else:
+            word = "ядер"
+        return f"{n} {word}"
+    text = f"{value:.2f}".rstrip("0").rstrip(".")
+    return f"{text} ядра"
+
+
+def _resource_snapshot() -> dict[str, Any]:
+    snap = runtime.resource_usage()
+    snap["jobs"] = get_manager().overview()
+
+    cpu_used_usec = snap.get("cpu_used_usec")
+    cpu_percent = None
+    now = time.time()
+    if cpu_used_usec is not None:
+        cpu_used_usec = float(cpu_used_usec)
+        prev = st.session_state.get("resource_cpu_sample")
+        if isinstance(prev, dict) and prev.get("used_usec") is not None:
+            dt = max(0.2, now - float(prev.get("t") or now))
+            du = max(0.0, cpu_used_usec - float(prev.get("used_usec") or cpu_used_usec))
+            cores = float(snap.get("cpu_limit") or os.cpu_count() or 1)
+            if cores > 0:
+                cpu_percent = du / 1_000_000.0 / (dt * cores) * 100.0
+                cpu_percent = max(0.0, min(100.0, cpu_percent))
+        st.session_state["resource_cpu_sample"] = {
+            "t": now,
+            "used_usec": cpu_used_usec,
+        }
+
+    snap["cpu_used_percent"] = cpu_percent
+    return snap
+
+
+def _render_resources() -> None:
+    with st.expander("Ресурсы", expanded=False):
+        try:
+            snap = _resource_snapshot()
+            jobs = snap.get("jobs") or {}
+
+            mem_limit = snap.get("memory_limit_mb")
+            mem_used = snap.get("memory_used_mb")
+            mem_percent = None
+            mem_free = None
+            if mem_limit and mem_used is not None:
+                mem_percent = max(0.0, min(100.0, mem_used / mem_limit * 100.0))
+                mem_free = max(0.0, mem_limit - mem_used)
+
+            col1, col2, col3, col4 = st.columns(4)
+            col1.metric(
+                "Память",
+                _fmt_mb(mem_used),
+                f"лимит {_fmt_mb(mem_limit)}" if mem_limit is not None else None,
+                delta_color="off",
+            )
+            if mem_free is not None:
+                col2.metric(
+                    "Занято",
+                    _fmt_percent(mem_percent),
+                    f"свободно {_fmt_mb(mem_free)}",
+                    delta_color="off",
+                )
+            else:
+                col2.metric("Занято", _fmt_percent(mem_percent))
+            col3.metric("CPU", _fmt_cores(snap.get("cpu_limit")))
+            col4.metric("Загрузка CPU", _fmt_percent(snap.get("cpu_used_percent")))
+
+            details = []
+            if snap.get("parent_rss_mb") is not None:
+                details.append(f"Интерфейс: {_fmt_mb(snap.get('parent_rss_mb'))}")
+            if jobs.get("worker_rss_mb") is not None:
+                details.append(f"Worker сейчас: {_fmt_mb(jobs.get('worker_rss_mb'))}")
+            if jobs.get("worker_peak_mb") is not None:
+                details.append(f"Пик worker: {_fmt_mb(jobs.get('worker_peak_mb'))}")
+            details.append(
+                f"Задачи: активные {jobs.get('active', 0)} · очередь {jobs.get('queued', 0)}"
+            )
+            details.append(f"Лимит на задачу: {_fmt_mb(jobs.get('job_memory_limit_mb'))}")
+            if snap.get("free_disk_mb") is not None:
+                details.append(f"Свободно на диске: {_fmt_mb(snap.get('free_disk_mb'))}")
+            if snap.get("cpu_usage_source") == "process":
+                details.append("CPU считается по процессу приложения: cgroup недоступен")
+
+            st.caption(" · ".join(details))
+            st.caption(f"Снимок: {time.strftime('%d.%m.%Y %H:%M:%S')}")
+            if st.button("Обновить", key="refresh_resources"):
+                st.rerun()
+        except Exception as exc:  # noqa: BLE001
+            st.caption(f"Метрики недоступны: {exc}")
+
+
 def _start_job(request_base: dict[str, Any], overrides: dict | None = None) -> str:
     request = dict(request_base)
     if overrides is not None:
@@ -419,6 +535,7 @@ _init_state()
 st.title("Сверка ЛПУ")
 st.caption("Загрузите задание — остальное система сделает сама.")
 st.write("")
+_render_resources()
 
 col_z, col_l, col_c = st.columns(3, gap="medium")
 with col_z:

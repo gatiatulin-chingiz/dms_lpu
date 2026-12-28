@@ -142,8 +142,63 @@ def read_json(path: Path, *, retries: int = 2) -> Any:
     return None
 
 
+def _windows_rss_mb(pid: int) -> float | None:
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi.dll", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    process_query_limited = 0x1000
+    process_query_information = 0x0400
+    process_vm_read = 0x0010
+    handle = kernel32.OpenProcess(process_query_limited, False, pid)
+    if not handle:
+        handle = kernel32.OpenProcess(
+            process_query_information | process_vm_read, False, pid
+        )
+    if not handle:
+        return None
+    try:
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(ProcessMemoryCounters)
+        if not psapi.GetProcessMemoryInfo(
+            handle, ctypes.byref(counters), counters.cb
+        ):
+            return None
+        return counters.WorkingSetSize / (1024 * 1024)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def rss_mb(pid: int | str | None = None) -> float | None:
-    """RSS процесса по /proc (Linux); None, если недоступно."""
+    """RSS процесса: Linux — /proc, Windows — psapi; None, если недоступно."""
+    if os.name == "nt":
+        try:
+            target = os.getpid() if pid in (None, "self") else int(pid)
+        except (TypeError, ValueError):
+            return None
+        try:
+            return _windows_rss_mb(target)
+        except Exception:  # noqa: BLE001
+            return None
+
     target = "self" if pid is None else str(pid)
     try:
         statm = Path(f"/proc/{target}/statm").read_text(encoding="ascii").split()
@@ -162,6 +217,145 @@ def free_disk_mb(path: Path | None = None) -> float | None:
         return usage.free / (1024 * 1024)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _read_text_file(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+
+
+def _read_int_file(path: Path, *, reject_huge: bool = False) -> int | None:
+    raw = _read_text_file(path)
+    if not raw or raw == "max":
+        return None
+    try:
+        value = int(raw.split()[0])
+    except (ValueError, IndexError):
+        return None
+    if value < 0 or (reject_huge and value > 2**62):
+        return None
+    return value
+
+
+def _first_int_file(paths: Iterable[Path], *, reject_huge: bool = False) -> int | None:
+    for path in paths:
+        value = _read_int_file(path, reject_huge=reject_huge)
+        if value is not None:
+            return value
+    return None
+
+
+def _bytes_to_mb(value: int | None) -> float | None:
+    if value is None:
+        return None
+    return round(value / (1024 * 1024), 1)
+
+
+def _parse_cpu_set(raw: str | None) -> int | None:
+    if not raw or raw == "0":
+        return 1 if raw == "0" else None
+    count = 0
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            try:
+                left, right = part.split("-", 1)
+                count += max(0, int(right) - int(left) + 1)
+            except ValueError:
+                continue
+        elif part.isdigit():
+            count += 1
+    return count or None
+
+
+def container_memory_mb() -> tuple[float | None, float | None]:
+    cgroup = Path("/sys/fs/cgroup")
+    limit = _first_int_file(
+        (cgroup / "memory.max", cgroup / "memory" / "memory.limit_in_bytes"),
+        reject_huge=True,
+    )
+    used = _first_int_file(
+        (cgroup / "memory.current", cgroup / "memory" / "memory.usage_in_bytes")
+    )
+    return _bytes_to_mb(limit), _bytes_to_mb(used)
+
+
+def container_cpu_limit() -> float | None:
+    cgroup = Path("/sys/fs/cgroup")
+    raw = _read_text_file(cgroup / "cpu.max")
+    if raw:
+        parts = raw.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            quota = int(parts[0])
+            period = int(parts[1])
+            if period > 0:
+                return round(quota / period, 2)
+        if len(parts) == 1 and parts[0].isdigit():
+            return round(int(parts[0]) / 100_000, 2)
+
+    quota = _read_int_file(cgroup / "cpu" / "cpu.cfs_quota_us")
+    period = _read_int_file(cgroup / "cpu" / "cpu.cfs_period_us")
+    if quota is not None and period:
+        return round(quota / period, 2)
+
+    cpus = _parse_cpu_set(_read_text_file(cgroup / "cpuset.cpus.effective"))
+    if cpus is None:
+        cpus = _parse_cpu_set(_read_text_file(cgroup / "cpuset" / "cpuset.cpus"))
+    if cpus is not None:
+        return float(cpus)
+    return None
+
+
+def container_cpu_usage_usec() -> int | None:
+    cgroup = Path("/sys/fs/cgroup")
+    raw = _read_text_file(cgroup / "cpu.stat")
+    if raw:
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "usage_usec":
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    break
+
+    raw = _read_text_file(cgroup / "cpuacct" / "cpuacct.usage")
+    if raw:
+        try:
+            return max(0, int(raw) // 1000)
+        except ValueError:
+            return None
+    return None
+
+
+def resource_usage() -> dict[str, Any]:
+    settings = load_settings()
+    mem_limit_mb, mem_used_mb = container_memory_mb()
+    cpu_limit = container_cpu_limit()
+    cpu_usage_source = "cgroup"
+    cpu_used_usec = container_cpu_usage_usec()
+    if cpu_used_usec is None:
+        cpu_used_usec = max(0, int(time.process_time() * 1_000_000))
+        cpu_usage_source = "process"
+
+    parent_rss = rss_mb()
+    free_disk = free_disk_mb()
+
+    return {
+        "memory_limit_mb": mem_limit_mb,
+        "memory_used_mb": mem_used_mb,
+        "cpu_limit": cpu_limit,
+        "cpu_used_usec": cpu_used_usec,
+        "cpu_usage_source": cpu_usage_source,
+        "parent_rss_mb": round(parent_rss, 1) if parent_rss is not None else None,
+        "free_disk_mb": round(free_disk, 1) if free_disk is not None else None,
+        "job_memory_limit_mb": settings.job_memory_limit_mb,
+        "max_concurrent_jobs": settings.max_concurrent_jobs,
+        "upload_limit_mb": settings.max_upload_mb,
+    }
 
 
 def safe_rmtree(path: Path | str | None) -> None:

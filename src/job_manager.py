@@ -220,6 +220,28 @@ class JobManager:
         with self._lock:
             self._protected_results[str(token)] = time.time() + ttl_sec
 
+    def overview(self) -> dict[str, Any]:
+        with self._lock:
+            active_ids = list(self._active)
+            active_states = [self._jobs[job_id] for job_id in active_ids if job_id in self._jobs]
+            worker_rss_values: list[float] = []
+            worker_peak = 0.0
+            for state in active_states:
+                pid = state.get("pid")
+                if pid:
+                    rss = runtime.rss_mb(pid)
+                    if rss is not None:
+                        worker_rss_values.append(rss)
+                worker_peak = max(worker_peak, float(state.get("peak_rss_mb") or 0.0))
+            return {
+                "active": len(active_ids),
+                "queued": len(self._queue),
+                "job_memory_limit_mb": self._settings.job_memory_limit_mb,
+                "max_concurrent_jobs": self._settings.max_concurrent_jobs,
+                "worker_rss_mb": round(max(worker_rss_values), 1) if worker_rss_values else None,
+                "worker_peak_mb": round(worker_peak, 1) if worker_peak > 0 else None,
+            }
+
     # --- internals ---
 
     def _ensure_started(self) -> None:
